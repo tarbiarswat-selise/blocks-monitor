@@ -20,13 +20,14 @@ const now = () => 1_800_000_000_000;
 const t = Math.floor(now() / 1000);
 const good = { sub: "user-1", email: "A@Example.com", tenant_id: KEY, iss: "https://issuer.test/x", aud: CLIENT, exp: t + 600 };
 
-function setup(extra: { issuers?: string[]; jwksCalls?: { n: number } } = {}) {
+function setup(extra: { issuers?: string[]; jwksCalls?: { n: number }; issuedToken?: string } = {}) {
   const jwk = { ...publicKey.export({ format: "jwk" }), kid: "k1", alg: "RS256", use: "sig" };
   const fetch = (async (url: string) => {
     if (url.endsWith("/api/.well-known/openid-configuration")) {
       return new Response(JSON.stringify({ issuer: null, jwks_uri: `${BASE}/api/.well-known/jwks.json`, token_endpoint: `${BASE}/api/oidc/token`, userinfo_endpoint: `${BASE}/api/auth/userinfo` }), { status: 200 });
     }
-    if (url.endsWith("/jwks.json")) { if (extra.jwksCalls) extra.jwksCalls.n += 1; return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }); }
+    if (new URL(url).pathname.endsWith("/jwks.json")) { expect(new URL(url).searchParams.get("tenant_id")).toBeTruthy(); if (extra.jwksCalls) extra.jwksCalls.n += 1; return new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }); }
+    if (extra.issuedToken && new URL(url).pathname === "/api/idp/callback") return new Response(JSON.stringify({ access_token: extra.issuedToken, expires_in: 3600 }), { status: 200 });
     return new Response("{}", { status: 404 });
   }) as typeof globalThis.fetch;
   return createOidc({ baseUrl: BASE, xBlocksKey: KEY, clientId: CLIENT, appOrigin: APP, fetch, now, ...(extra.issuers ? { issuers: extra.issuers } : {}) });
@@ -44,10 +45,10 @@ describe("OIDC token verification", () => {
     expect(claims).toMatchObject({ sub: "user-1", email: "a@example.com", tenantId: KEY });
     expect((await oidc.verify(sign(good))).sub).toBe("user-1");
   });
-  it("rejects a forged signature, an unknown kid and alg none", async () => {
+  it("rejects a forged signature, an unknown kid the issuer does not confirm, and alg none", async () => {
     const oidc = setup();
     await rejects(oidc.verify(sign(good, { key: other.privateKey })), "signature");
-    await rejects(oidc.verify(sign(good, { kid: "nope" })), "kid");
+    await rejects(oidc.verify(sign(good, { kid: "nope" })), "issuer_unconfirmed");
     const unsigned = `${b64({ alg: "none" })}.${b64(good)}.`;
     await rejects(oidc.verify(unsigned), "alg");
   });
@@ -72,5 +73,16 @@ describe("OIDC token verification", () => {
     await oidc.verify(sign(good));
     await oidc.verify(sign(good, { kid: "k1" }));
     expect(calls.n).toBe(1);
+  });
+});
+
+describe("tokens from the IAM's own token endpoint", () => {
+  it("trusts a token received through the code exchange even when its key is not published, but not a token handed in", async () => {
+    const issuedToken = sign(good, { kid: "unpublished" });
+    const handedIn = sign({ ...good, sub: "someone-else" }, { kid: "unpublished" });
+    const oidc = setup({ issuedToken });
+    await oidc.exchange("code", "state");
+    expect((await oidc.verify(issuedToken)).sub).toBe(good.sub);
+    await expect(oidc.verify(handedIn)).rejects.toBeInstanceOf(OidcRejected);
   });
 });

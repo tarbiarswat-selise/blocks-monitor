@@ -1,7 +1,7 @@
 // Blocks developer IAM OpenID Connect on the server: token verification against the IAM's JWKS (signature, exp/nbf,
 // iss, aud/azp, tenant), the code exchange and refresh. Tokens never leave this server: the BFF keeps them in the
 // mf_session store and the browser only ever holds the HttpOnly session cookie. Nothing here logs a token.
-import { createPublicKey, createVerify, type JsonWebKey, type KeyObject } from "node:crypto";
+import { createHash, createPublicKey, createVerify, type JsonWebKey, type KeyObject } from "node:crypto";
 
 export interface OidcConfig {
   /** The developer IAM base, e.g. https://dev-iam.blocksdevelopers.com (VITE_BLOCKS_OIDC_URL). */
@@ -92,7 +92,10 @@ export function createOidc(c: OidcConfig) {
     const jwksUri = str(doc?.jwks_uri);
     const tokenEndpoint = str(doc?.token_endpoint);
     if (!jwksUri.startsWith("https://") || !tokenEndpoint.startsWith("https://")) throw new OidcUnavailable();
-    const value: Discovery = { issuer: str(doc.issuer) || null, jwksUri, tokenEndpoint, userinfoEndpoint: str(doc.userinfo_endpoint).startsWith("https://") ? str(doc.userinfo_endpoint) : null };
+    // Blocks IAM signs with one key per tenant: the published URLs default to tenant "api", so name our tenant.
+    const forTenant = (u: string): string => { const x = new URL(u); x.searchParams.set("tenant_id", c.xBlocksKey); return x.toString(); };
+    const userinfo = str(doc.userinfo_endpoint);
+    const value: Discovery = { issuer: str(doc.issuer) || null, jwksUri: forTenant(jwksUri), tokenEndpoint, userinfoEndpoint: userinfo.startsWith("https://") ? forTenant(userinfo) : null };
     discovery = { at: now(), value };
     return value;
   }
@@ -123,7 +126,8 @@ export function createOidc(c: OidcConfig) {
     await jwksPending;
   }
 
-  const allowedAud = (): Set<string> => new Set([c.clientId, c.appOrigin, ...(c.audiences ?? [])].filter(Boolean));
+  // Blocks IAM issues its access tokens for itself (aud = the IAM's own URL); the client and tenant checks bind them to us.
+  const allowedAud = (): Set<string> => new Set([c.clientId, c.appOrigin, base, ...(c.audiences ?? [])].filter(Boolean));
 
   /** Verifies an IAM access (or id) token. Throws OidcRejected (401) or an error with status 503 (IAM unreachable). */
   async function verify(token: string): Promise<OidcClaims> {
@@ -142,13 +146,19 @@ export function createOidc(c: OidcConfig) {
       await loadJwks(true); // a rotated key
       candidates = [jwks!.keys.get(kid)].filter(Boolean) as KeyObject[];
     }
-    if (candidates.length === 0) throw new OidcRejected("kid");
-    const signed = Buffer.from(`${parts[0]}.${parts[1]}`);
-    const sig = Buffer.from(parts[2], "base64url");
-    const ok = candidates.some((key) => {
-      try { return createVerify(hash).update(signed).verify(key, sig); } catch { return false; }
-    });
-    if (!ok) throw new OidcRejected("signature");
+    if (candidates.length > 0) {
+      const signed = Buffer.from(`${parts[0]}.${parts[1]}`);
+      const sig = Buffer.from(parts[2], "base64url");
+      const ok = candidates.some((key) => {
+        try { return createVerify(hash).update(signed).verify(key, sig); } catch { return false; }
+      });
+      if (!ok) throw new OidcRejected("signature");
+    } else if (!issuedToUs(token)) {
+      // Blocks IAM signs access tokens with a key it does not publish in its JWKS (the token names a certificate
+      // thumbprint). A token this server got straight from the token endpoint over TLS is trusted (OpenID Connect Core
+      // 3.1.3.7); any other token needs the issuer to vouch for it through userinfo, for the token's own subject.
+      await vouchedByIssuer(token, payload);
+    }
 
     const t = Math.floor(now() / 1000);
     const exp = typeof payload.exp === "number" ? payload.exp : NaN;
@@ -172,6 +182,39 @@ export function createOidc(c: OidcConfig) {
     return { sub, exp, tenantId, raw: payload, ...profileClaims(payload) };
   }
 
+  /** Access tokens this server received from the IAM's token endpoint (code exchange or refresh), by SHA-256, until
+   *  they expire. Only these skip the signature check; a restart forgets them and the person signs in again. */
+  // Process-wide: the dev server can hold more than one instance of this module (one per middleware graph).
+  const g = globalThis as { __mfOidcIssuedTokens?: Map<string, number> };
+  const issued = (g.__mfOidcIssuedTokens ??= new Map<string, number>());
+  const tokenKey = (token: string) => createHash("sha256").update(token).digest("hex");
+  function rememberIssued(token: string, expiresInSec: number): void {
+    for (const [k, until] of issued) if (until <= now()) issued.delete(k);
+    if (issued.size > 20_000) issued.delete(issued.keys().next().value!);
+    issued.set(tokenKey(token), now() + Math.max(60, Math.min(expiresInSec, 86_400)) * 1000);
+  }
+  function issuedToUs(token: string): boolean {
+    const until = issued.get(tokenKey(token));
+    return until !== undefined && until > now();
+  }
+
+  /** Tokens the issuer confirmed through userinfo, by SHA-256, until they expire (bounded). */
+  const vouched = new Map<string, number>();
+  async function vouchedByIssuer(token: string, payload: Record<string, unknown>): Promise<void> {
+    const key = createHash("sha256").update(token).digest("hex");
+    const until = vouched.get(key);
+    if (until && until > now()) return;
+    const claimedSub = (str(payload.user_id) || str(payload.sub)).replace(/^[^|]+\|/, "");
+    const who = await userinfo(token);
+    if (!who || !who.sub || !claimedSub || who.sub !== claimedSub) {
+      c.warn?.(`[oidc] rejected: the issuer did not confirm the token (${!who ? "userinfo refused" : !who.sub ? "userinfo without a user id" : !claimedSub ? "token without a subject" : "different user"})`);
+      throw new OidcRejected("issuer_unconfirmed");
+    }
+    const exp = typeof payload.exp === "number" ? payload.exp * 1000 : now() + 60_000;
+    if (vouched.size > 5000) vouched.clear();
+    vouched.set(key, Math.min(exp, now() + 10 * 60_000));
+  }
+
   /** The user's profile from the IAM's userinfo endpoint (email and names are often absent from the access token). */
   async function userinfo(accessToken: string): Promise<Pick<OidcClaims, "email" | "firstName" | "lastName" | "displayName"> & { sub: string } | null> {
     const d = await discover();
@@ -181,7 +224,10 @@ export function createOidc(c: OidcConfig) {
       const data = body && typeof body.data === "object" && body.data ? body.data as Record<string, unknown> : body;
       return { sub: (str(data.user_id) || str(data.sub) || str(data.itemId) || str(data.ItemId)).replace(/^[^|]+\|/, ""), ...profileClaims(data) };
     } catch (e) {
-      if (e instanceof OidcRejected) return null;
+      if (e instanceof OidcRejected) {
+        c.warn?.(`[oidc] userinfo refused (${e.reason})`);
+        return null;
+      }
       throw e;
     }
   }
@@ -206,6 +252,7 @@ export function createOidc(c: OidcConfig) {
     const body = await getJson(url.toString(), { method: "GET", redirect: "manual" });
     const tokens = tokensOf(body);
     if (!tokens) throw new OidcRejected("no_token");
+    rememberIssued(tokens.accessToken, tokens.expiresInSec);
     return tokens;
   }
 
@@ -224,6 +271,7 @@ export function createOidc(c: OidcConfig) {
       if (!res.ok) return { ok: false, refused: true };
       const tokens = tokensOf(await res.json().catch(() => null));
       if (!tokens) return { ok: false, refused: true };
+      rememberIssued(tokens.accessToken, tokens.expiresInSec);
       return { ok: true, tokens: { ...tokens, refreshToken: tokens.refreshToken || refreshToken } };
     } catch { return { ok: false, refused: false }; }
   }

@@ -126,7 +126,8 @@ export function createBlocksHost(o: {
       try {
         const claims = await oidc.verify(r.tokens.accessToken);
         return { ok: true, tokens: { accessToken: r.tokens.accessToken, refreshToken: r.tokens.refreshToken || t.refreshToken,
-          expiresAtMs: Math.min(Date.now() + r.tokens.expiresInSec * 1000, claims.exp * 1000), userId: claims.sub } };
+          // the session stays with the Factory account it was opened for
+          expiresAtMs: Math.min(Date.now() + r.tokens.expiresInSec * 1000, claims.exp * 1000), userId: (t as { userId?: string }).userId || claims.sub } };
       } catch (e) { return { ok: false, refused: e instanceof OidcRejected }; }
     },
   };
@@ -189,6 +190,28 @@ export function createBlocksHost(o: {
     }
     return hit ?? fromToken;
   }
+  /** A Blocks-developer identity is the Factory IAM user with the same email: existing accounts keep their projects,
+   *  workspace and roles (the Factory's RBAC lives in its own IAM). A first-time person gets a Factory IAM user made with
+   *  the service identity and activated, with a random password nobody knows (they always sign in through Blocks). */
+  const factoryUsers = new Map<string, { at: number; userId: string }>();
+  async function factoryUserFor(p: Profile): Promise<string | null> {
+    const email = p.email.trim().toLowerCase();
+    if (!signupBackend || !email.includes("@")) return null;
+    const hit = factoryUsers.get(email);
+    if (hit && Date.now() - hit.at < PROFILE_TTL_MS) return hit.userId;
+    let found = await signupBackend.findUser(email);
+    if (!found) {
+      const password = `Mf1!${randomBytes(24).toString("base64url")}`;
+      const made = await signupBackend.createUser({ email, firstName: p.firstName || email.split("@")[0], lastName: p.lastName || "", password });
+      found = made.ok ? { userId: made.userId, active: false, firstName: p.firstName } : made.reason === "exists" ? await signupBackend.findUser(email) : null;
+      if (!found) { console.warn(`[oidc] no Factory account for a Blocks sign-in (${made.ok ? "lookup" : made.reason})`); return null; }
+    }
+    if (!found.active && !(await signupBackend.activateUser(found.userId))) { console.warn("[oidc] the Factory account could not be activated"); return null; }
+    factoryUsers.delete(email);
+    factoryUsers.set(email, { at: Date.now(), userId: found.userId });
+    if (factoryUsers.size > 5000) factoryUsers.delete(factoryUsers.keys().next().value!);
+    return found.userId;
+  }
   const appDomain = new URL(o.appOrigin).hostname;
   /** The verified caller as the functions see them. The Factory tenant is always the data tenant. */
   const verify = async (token: string): Promise<FnContext> => {
@@ -205,8 +228,12 @@ export function createBlocksHost(o: {
     try { claims = await oidc.verify(token); }
     catch (e) { if (e instanceof OidcRejected) throw new Error("oidc_rejected"); throw e; }
     const p = await oidcProfile(claims, token);
-    const isSuper = Boolean(p.email) && superAdminEmails.has(p.email);
-    return { tenantId: env.tenant ?? "", userId: claims.sub, email: p.email, roles: isSuper ? ["mf-user", "mf-super-admin"] : ["mf-user"],
+    const isSuper = Boolean(p.email) && superAdminEmails.has(p.email.toLowerCase());
+    // Without a Factory account the caller cannot own data (the Factory's RBAC is its IAM): refuse rather than half-work.
+    const factoryUserId = await factoryUserFor(p).catch((e: unknown) => { console.warn(`[oidc] Factory account lookup failed: ${e instanceof Error ? e.message.slice(0, 160) : "error"}`); return null; });
+    if (!factoryUserId) throw new Error("oidc_unavailable");
+    if (factoryUserId !== claims.sub) rememberProfile(factoryUserId, p);
+    return { tenantId: env.tenant ?? "", userId: factoryUserId, email: p.email, roles: isSuper ? ["mf-user", "mf-super-admin"] : ["mf-user"],
       permissions: [], organizationId: "default", isAuthenticated: true, impersonated: false, applicationDomain: appDomain,
       identitySource: "iam", displayName: p.displayName || p.email };
   };
@@ -818,11 +845,13 @@ export function createBlocksHost(o: {
           }
           const context = await verify(tokens.accessToken);
           const expiresAtMs = Math.min(Date.now() + tokens.expiresInSec * 1000, claims.exp * 1000);
-          sessions.create(req, res, { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || "oidc-session", expiresAtMs, userId: claims.sub });
+          // The session belongs to the Factory account the sign-in maps to (the caller resolution compares against it).
+          sessions.create(req, res, { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || "oidc-session", expiresAtMs, userId: context.userId });
           await ensurePersonalWorkspace(context).catch(() => null);
           return send(res, 200, { ok: true, data: { profile: profileOf(context), expiresInSec: Math.max(0, Math.round((expiresAtMs - Date.now()) / 1000)) } });
         } catch (e) {
-          if (e instanceof OidcRejected) return send(res, 401, { ok: false, error: { code: "unauthenticated" } });
+          if (e instanceof OidcRejected) { console.warn(`[idp/callback] sign-in rejected: ${e.reason}`); return send(res, 401, { ok: false, error: { code: "unauthenticated" } }); }
+          console.warn(`[idp/callback] IAM unavailable: ${e instanceof Error ? e.message.slice(0, 160) : "error"}`);
           return send(res, 503, { ok: false, error: { code: "iam_unavailable" } });
         }
       }
