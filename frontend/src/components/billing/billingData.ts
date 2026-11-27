@@ -42,7 +42,7 @@ export function isBillingMissing(e: unknown): boolean {
 export function billingErrorText(e: unknown): string {
   if (isBillingMissing(e)) return t("billing.errors.notAvailable", "This isn't available yet. Try again later.");
   if (e instanceof FunctionError) {
-    if (e.code === "forbidden") return t("billing.errors.workspaceOwnerOnly", "Only the workspace owner can do this.");
+    if (e.code === "forbidden") return t("billing.errors.workspaceOwnerOnly", "Only the account owner can do this.");
     if (e.code === "not_found" || e.code === "coupon_not_found") return t("billing.errors.couponUnknown", "We don't know this code. Check it and try again.");
     if (e.code === "conflict" || e.code === "coupon_used") return t("billing.errors.couponUsed", "This code has already been used.");
     if (e.code === "coupon_expired") return t("billing.errors.couponExpired", "This code has expired.");

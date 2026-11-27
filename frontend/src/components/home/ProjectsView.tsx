@@ -61,9 +61,9 @@ function useWarmProject(): (p: ProjectRecord) => void {
   };
 }
 
-/** "New project" navigates to the /new form. */
+/** "New project" opens the guided project start over the page; nothing is created until its last step. */
 function useCreate() {
-  const create = async () => { window.location.href = "/new"; };
+  const create = async () => { openGuidedStart(); };
   return { creating: false, error: null as string | null, create };
 }
 

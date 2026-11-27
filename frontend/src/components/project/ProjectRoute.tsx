@@ -13,6 +13,7 @@ import { stepPath } from "@/domain/phases";
 import { preloadStepChunk, prefetchProjectStep, stepSlugOf } from "@/components/project/stepPrefetch";
 import { ProjectNav } from "@/components/project/ProjectNav";
 import { TeamLauncher } from "@/components/team";
+import { BlocksLinkNotice } from "@/components/blocksProject/BlocksLinkNotice";
 import { Banner, Button } from "@/ui/kit";
 
 function Skeleton() {
@@ -122,7 +123,7 @@ function BlocksProjectRoute({ id }: { id: string }) {
   // the skeleton is for the first load only: a cached project renders at once while TanStack refreshes it
   if ((decision === "wait" && !project) || typeof decision === "object") return <Skeleton />;
   if (decision === "missing" || !project) return <Navigate to="/projects" replace state={{ notice: missingNotice() }} />;
-  return <><ProjectNav projectId={id} /><TeamLauncher projectId={id} /><Outlet /></>;
+  return <><ProjectNav projectId={id} /><TeamLauncher projectId={id} /><BlocksLinkNotice projectId={id} /><Outlet /></>;
 }
 
 /** The index of /p/:id: opens the project where it stands (the same step the shell links to). */

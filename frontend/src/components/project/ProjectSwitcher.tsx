@@ -1,9 +1,8 @@
-/** The top bar's first control. On a project page (/p/:id/*) it is the PROJECT SWITCHER: the project's name with the
- *  workspace's name small under it. Its menu finds a project of the workspace (the open one pinned first and checked),
- *  each with its type, the step it stands at ("Business Analysis · Step 2 of 4") and a dot when something waits for you
- *  there (projectNow), then "All projects" and "Switch workspace" (the account menu's own workspace list, folded).
+/** The top bar's first control. On a project page (/p/:id/*) it is the PROJECT SWITCHER: the project's name. Its menu
+ *  finds one of the person's projects (the open one pinned first and checked), each with its type, the step it stands at
+ *  ("Business Analysis · Step 2 of 4") and a dot when something waits for you there (projectNow), then "All projects".
  *  Picking another project opens it where it stands (/p/:id, as the Projects page does); when something is unfinished
- *  here, LeaveProjectDialog asks first. Everywhere else it is the workspace switcher. */
+ *  here, LeaveProjectDialog asks first. Everywhere else the top bar has no switcher. */
 import { t, useT } from "@/i18n";
 import { phaseName } from "@/components/project/stepNames";
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type RefObject } from "react";
@@ -11,7 +10,6 @@ import { Link, useLocation, useNavigate } from "react-router-dom";
 import { Check, ChevronDown, FolderKanban, LayoutGrid, Search } from "lucide-react";
 import { useProjectList, type ProjectRecord } from "@/blocks/projects";
 import { useRouteProject } from "@/blocks/projects/reads";
-import { useWorkspaces } from "@/blocks/workspaces/store";
 import { PHASE_COUNT, phaseNumber, phaseOf } from "@/domain/phases";
 import { projectsByActivity } from "@/domain/dashboard";
 import { initialsOf } from "@/state/workspaces";
@@ -19,7 +17,6 @@ import { cn } from "@/lib/cn";
 import { MENU_ITEM, MENU_PANEL } from "@/ui/kit";
 import { FOCUS_ITEMS, Popover } from "@/ui/popover";
 import { useProjectsNow } from "@/components/home/ProjectNowParts";
-import { AccountWorkspacesFold, CreateWorkspaceDialog, WorkspaceSwitcher } from "@/components/workspace/WorkspaceSwitcher";
 import { TypeChip } from "./TypeChip";
 import { LeaveGuardHost } from "./LeaveGuardHost";
 import { confirmLeave, useLeaveGuardWarm } from "./leaveGuardStore";
@@ -45,20 +42,18 @@ export function stepLine(step: ProjectRecord["step"]): string {
   return `${phaseName(phaseOf(step))} · ${t("project.nav.stepOf", "Step {at} of {total}", { at: phaseNumber(step), total: PHASE_COUNT })}`;
 }
 
-/** The project switcher on a project page; the workspace switcher everywhere else. */
+/** The project switcher on a project page; nothing everywhere else. */
 export function TopBarSwitcher() {
   const route = useRouteProject();
   if (route.id && route.isBlocks) return <ProjectSwitcher projectId={route.id} name={route.project?.name ?? (route.isLoading ? null : "")} />;
-  return <WorkspaceSwitcher />;
+  return null;
 }
 
 function ProjectSwitcher({ projectId, name }: { projectId: string; name: string | null }) {
   const t = useT();
-  const workspace = useWorkspaces((s) => s.workspaces.find((w) => w.id === s.workspaceId) ?? null);
   const { pathname } = useLocation();
   const navigate = useNavigate();
   const [open, setOpen] = useState(false);
-  const [creating, setCreating] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
@@ -84,29 +79,25 @@ function ProjectSwitcher({ projectId, name }: { projectId: string; name: string 
 
   const loading = name === null;
   const label = name || t("project.switcher.project", "Project");
-  const where = workspace?.name ?? "";
   return (
     <div className="shrink-0 sm:relative" ref={box}>
       <button ref={trigger} type="button" onClick={() => setOpen(!open)} aria-haspopup="menu" aria-expanded={open} aria-busy={loading || undefined}
-        aria-label={loading ? t("project.switcher.loadingAria", "Project: loading. Switch project") : where ? t("project.switcher.triggerAriaIn", "Project: {name}, in {workspace}. Switch project", { name: label, workspace: where }) : t("project.switcher.triggerAria", "Project: {name}. Switch project", { name: label })}
+        aria-label={loading ? t("project.switcher.loadingAria", "Project: loading. Switch project") : t("project.switcher.triggerAria", "Project: {name}. Switch project", { name: label })}
         className="flex h-12 shrink-0 items-center gap-3 rounded-full bg-surface p-[5px] text-left transition hover:bg-line md:pr-4 dark:ring-1 dark:ring-line">
         <span aria-hidden="true" className="grid h-[38px] w-[38px] shrink-0 place-items-center rounded-full bg-accent-soft text-[rgb(var(--c-accent-text))]"><FolderKanban size={18} /></span>
         <span className="hidden min-w-0 leading-tight md:block md:max-w-[120px] lg:max-w-[160px] xl:max-w-[220px]">
           {loading
             ? <span aria-hidden="true" className="block h-3 w-24 animate-pulse rounded-full bg-line motion-reduce:animate-none" />
             : <span title={label} className="block truncate text-[14px] font-medium text-ink">{label}</span>}
-          {where && <span title={where} className="mt-0.5 block truncate text-[12px] text-ink3">{where}</span>}
         </span>
         <ChevronDown size={16} aria-hidden="true" className="hidden shrink-0 text-ink3 md:block" />
       </button>
       {open && (
         <Popover anchorRef={trigger} panelRef={menu} mobileSheet onClose={() => setOpen(false)} role="menu" aria-label={t("project.switcher.switchProject", "Switch project")}
           className={cn(MENU_PANEL, "scroll-thin sm:w-[23rem]")}>
-          <SwitcherMenu currentId={projectId} workspaceName={where} menu={menu} onChoose={(id) => void choose(id)} close={close}
-            onCreate={() => { setOpen(false); setCreating(true); }} />
+          <SwitcherMenu currentId={projectId} menu={menu} onChoose={(id) => void choose(id)} close={close} />
         </Popover>
       )}
-      <CreateWorkspaceDialog open={creating} onClose={() => setCreating(false)} returnFocus={trigger} />
       <LeaveGuardHost projectId={projectId} projectName={name ?? ""} />
     </div>
   );
@@ -115,9 +106,9 @@ function ProjectSwitcher({ projectId, name }: { projectId: string; name: string 
 /** The menu's body, mounted while it is open (its reads start with it: the project list is the top bar's search's, the
  *  "waiting for you" dots the Dashboard's). Keys: Up / Down move through the search field and the rows, Home / End
  *  jump (outside the field), Enter in the field opens the first match, Escape first empties the field, Tab leaves. */
-function SwitcherMenu({ currentId, workspaceName, menu, onChoose, close, onCreate }: {
-  currentId: string; workspaceName: string; menu: RefObject<HTMLDivElement>;
-  onChoose: (id: string) => void; close: (refocus: boolean) => void; onCreate: () => void;
+function SwitcherMenu({ currentId, menu, onChoose, close }: {
+  currentId: string; menu: RefObject<HTMLDivElement>;
+  onChoose: (id: string) => void; close: (refocus: boolean) => void;
 }) {
   const t = useT();
   const list = useProjectList();
@@ -156,7 +147,7 @@ function SwitcherMenu({ currentId, workspaceName, menu, onChoose, close, onCreat
     <div onKeyDown={onKeyDown}>
       <div className="flex items-baseline justify-between gap-3 px-3 pb-1.5 pt-2">
         <span id={groupId} className="min-w-0 truncate text-[12px] font-medium uppercase tracking-wider text-ink3">
-          {workspaceName ? t("project.switcher.projectsIn", "Projects in {workspace}", { workspace: workspaceName }) : t("project.switcher.projects", "Projects")}
+          {t("project.switcher.projects", "Projects")}
         </span>
         {all.length > 1 && <span className="num shrink-0 text-[12px] text-ink3">{all.length}</span>}
       </div>
@@ -212,7 +203,6 @@ function SwitcherMenu({ currentId, workspaceName, menu, onChoose, close, onCreat
       </div>
       <div className="mt-1 border-t border-line pt-1">
         <Link to="/projects" role="menuitem" className={ITEM} onClick={() => close(false)}><LayoutGrid size={16} aria-hidden="true" /> {t("project.switcher.allProjects", "All projects")}</Link>
-        <AccountWorkspacesFold close={close} onCreate={onCreate} />
       </div>
     </div>
   );

@@ -101,7 +101,7 @@
     "redeemed": "Gutschein eingelöst. Ihr Guthaben ist aktualisiert.",
     "loading": "Ihr Plan und Ihre Nutzung werden geladen",
     "unavailableTitle": "Plan und Nutzung können gerade nicht angezeigt werden",
-    "unavailableMissing": "Guthaben und Nutzung erscheinen hier, sobald die Abrechnung für diesen Workspace aktiviert ist. Ihre Projekte laufen weiter.",
+    "unavailableMissing": "Ihr Guthaben und Ihre Nutzung erscheinen hier, sobald die Abrechnung für Ihr Konto aktiviert ist. Ihre Projekte laufen weiter.",
     "unavailableError": "Versuchen Sie es in einem Moment erneut. Ihr Guthaben und Ihre Projekte sind nicht betroffen.",
     "changePlan": "Plan wechseln",
     "creditLeft": "Verbleibendes Guthaben",
@@ -123,12 +123,12 @@
     "moreOne": "und {n} weiteres Projekt",
     "moreMany": "und {n} weitere Projekte",
     "redeemTitle": "Gutschein einlösen",
-    "title": "Plan und Nutzung"
+    "title": "Ihr Plan und Ihre Nutzung"
   },
   "page": {
     "eyebrow": "Abrechnung",
     "title": "Plan und Zahlungen",
-    "subtitle": "Für {workspace}. Die Quittungen aller Zahlungen bleiben hier abrufbar.",
+    "subtitle": "Ihr Plan und Ihre Zahlungen. Die Quittungen aller Zahlungen bleiben hier abrufbar.",
     "loading": "Ihr Plan wird geladen",
     "errorTitle": "Ihr Plan kann gerade nicht angezeigt werden",
     "errorText": "Versuchen Sie es in einem Moment erneut. Ihr Plan und Ihr Guthaben sind nicht betroffen.",
@@ -295,7 +295,7 @@
     "providerUnavailable": "Der Zahlungsdienst hat nicht geantwortet. Es wurde nichts geändert; versuchen Sie es in einem Moment erneut.",
     "somethingWrong": "Etwas ist schiefgelaufen. Es wurde nichts belastet; versuchen Sie es erneut.",
     "usageUnavailable": "Die Nutzung ist gerade nicht verfügbar.",
-    "workspaceOwnerOnly": "Nur die Inhaberin oder der Inhaber des Workspace kann das tun.",
+    "workspaceOwnerOnly": "Nur die Inhaberin oder der Inhaber des Kontos kann das tun.",
     "otherOrganization": "Ihre Anmeldung gilt für eine andere Organisation. Wechseln Sie zu dieser Organisation, um ihren Plan zu verwalten.",
     "billingProfile": "Ergänzen Sie die Rechnungsangaben Ihrer Organisation, bevor Sie einen bezahlten Plan wählen.",
     "billingRefused": "Der Abrechnungsdienst hat diese Änderung abgelehnt. Es wurde nichts belastet; versuchen Sie es später noch einmal.",

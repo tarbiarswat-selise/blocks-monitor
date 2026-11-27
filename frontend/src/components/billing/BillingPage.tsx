@@ -21,7 +21,7 @@ export default function BillingPage() {
   return (
     <>
       <PageHeader eyebrow={t("billing.page.eyebrow", "Billing")} title={t("billing.page.title", "Plan and payments")}
-        subtitle={ws ? t("billing.page.subtitle", "For {workspace}. Receipts for every payment stay here.", { workspace: ws.name }) : undefined} />
+        subtitle={ws ? t("billing.page.subtitle", "Your plan and payments. Receipts for every payment stay here.") : undefined} />
       {!ws || account.isPending ? (
         <div role="status" aria-label={t("billing.page.loading", "Loading your plan")} className="flex flex-col gap-6">
           <span className="hatched block h-40 rounded-card bg-surface2" />

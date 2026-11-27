@@ -14,6 +14,7 @@ import type { DocTreeData } from "@/blocks/projects/docReads";
 import { toCreateArgs } from "@/domain/guidedStart";
 import { CLIENT_DOCS_FOLDER, findTopFolder } from "@/components/setup/shareModel";
 import * as real from "../journey/real";
+import { linkBlocksProject } from "@/components/blocksProject/blocksLink";
 import type { SetupOps } from "./setupTalk";
 
 const ALREADY = "business.alreadyHandedOver";
@@ -33,6 +34,7 @@ export function useSetupOps(tree: DocTreeData | undefined): SetupOps {
 
     create: async (answers, login, requestId) => {
       const r = await latest.current.create(toCreateArgs(answers, login), requestId);
+      void linkBlocksProject(r.project);
       return r.project.id;
     },
 

@@ -83,7 +83,7 @@ export function PlanUsageView({ state, onChangePlan, coupon }: {
     return (
       <EmptyState icon={<Wallet size={28} strokeWidth={1.75} />} title={t("billing.planUsage.unavailableTitle", "Plan and usage can't be shown right now")}
         text={state.missing
-          ? t("billing.planUsage.unavailableMissing", "Credit and usage appear here once billing is switched on for this workspace. Your projects keep working.")
+          ? t("billing.planUsage.unavailableMissing", "Your credit and usage appear here once billing is switched on for your account. Your projects keep working.")
           : t("billing.planUsage.unavailableError", "Try again in a moment. Your credit and your projects are not affected.")} />
     );
   }
@@ -206,7 +206,7 @@ export function PlanUsageCard() {
   const state = planUsageState(summary, Boolean(workspace));
   return (
     <div id="plan" tabIndex={-1} className="scroll-mt-6 outline-none">
-      <Card title={t("billing.planUsage.title", "Plan and usage")} icon={<Wallet size={18} strokeWidth={1.75} />}>
+      <Card title={t("billing.planUsage.title", "Your plan and usage")} icon={<Wallet size={18} strokeWidth={1.75} />}>
         <PlanUsageView state={state} onChangePlan={() => setChoosing(true)}
           coupon={<RedeemCouponForm onRedeem={(code) => redeem.mutate(code)} pending={redeem.isPending}
             error={redeem.isError ? billingErrorText(redeem.error) : null} done={redeem.isSuccess} />} />

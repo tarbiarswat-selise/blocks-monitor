@@ -7,6 +7,8 @@
 // It reads the session and never writes it; the session clears the query cache on sign-out. Reads are one wave
 // (memberships, bell, and the remembered workspace's team / roles) plus the dependent workspace-name wave;
 // without a remembered workspace: memberships (+ all workspaces for the super admin), then workspaces / team / roles / bell.
+// When the session names the person's single personal workspace (workspaceId from /api/auth/session, created by the server)
+// the store is pinned to it: it is the only workspace listed and active, nothing is remembered and switching is refused.
 import { QueryObserver, type QueryObserverOptions, type QueryObserverResult } from "@tanstack/react-query";
 import { claimCacheFor, queryClient } from "../queryClient";
 import { useSession, whenRefreshSettled, type BlocksProfile } from "../session";
@@ -42,6 +44,8 @@ let sessionUid: string | null = null;
 let profile: BlocksProfile | null = null;
 let bootstrapDone = false;
 let chosen: string | null = null;
+/** The server-named personal workspace for this session (useSession workspaceId), or null when the server names none. */
+let pinned: string | null = null;
 /** True while the active workspace is a placeholder (the first membership) until the workspace names arrive. */
 let tentative = false;
 let readsStarted = false;
@@ -169,6 +173,10 @@ export function defaultWorkspace(list: readonly MyWorkspace[]): MyWorkspace | nu
 }
 
 export function pickActive(uid: string, ids: readonly string[], list: MyWorkspace[] | null): string | null {
+  if (pinned) {
+    tentative = false;
+    return pinned;
+  }
   const known = (id: string | null): id is string => !!id && ids.includes(id);
   if (known(chosen) && !(tentative && list)) return chosen;
   const stored = readStored(uid);
@@ -212,12 +220,14 @@ function recompute(): void {
   const ids = [...new Set(memberships.map((m) => m.WorkspaceId))];
   // The workspace list of the person's role: every workspace for the super admin, the ones behind my memberships otherwise.
   // When the role changes during the session the old list stays on screen until the new one has come, then it goes.
-  const listName = superAdmin ? "allWorkspaces" : "workspaces";
-  const otherName = superAdmin ? "workspaces" : "allWorkspaces";
+  // Pinned: only the personal workspace is read, for the super admin too (never the platform's whole list).
+  const everyWorkspace = superAdmin && !pinned;
+  const listName = everyWorkspace ? "allWorkspaces" : "workspaces";
+  const otherName = everyWorkspace ? "workspaces" : "allWorkspaces";
   let wsR = result(listName);
   const otherR = result(otherName);
   if (otherR) {
-    const listDone = settled(wsR) || (!superAdmin && Boolean(memR?.data) && ids.length === 0);
+    const listDone = settled(wsR) || (!everyWorkspace && !pinned && Boolean(memR?.data) && ids.length === 0);
     if (listDone) unwatch(otherName);
     else if (otherR.data) wsR = otherR;
   }
@@ -225,7 +235,8 @@ function recompute(): void {
   const customRows: WorkspaceRoleRow[] = rolesR?.data ?? [];
   const customRoles = roleDefs(customRows).filter((r) => !r.isBuiltIn);
 
-  const workspaces = wsRows ? buildWorkspaces(superAdmin, wsRows, memberships, customRoles) : [];
+  const built = wsRows ? buildWorkspaces(superAdmin, wsRows, memberships, customRoles) : [];
+  const workspaces = pinned ? built.filter((w) => w.id === pinned) : built;
   const listIds = wsRows ? workspaces.map((w) => w.id) : superAdmin ? [] : ids;
   if (remembered && settled(superAdmin ? wsR : memR)) remembered = false;
   const active = remembered ? chosen : pickActive(uid, listIds, wsRows ? workspaces : null);
@@ -238,7 +249,8 @@ function recompute(): void {
   }
 
   if (readsStarted) {
-    if (memR?.data) {
+    if (pinned) watch("workspaces", myWorkspacesOptions(uid, [pinned]));
+    else if (memR?.data) {
       if (superAdmin) watch("allWorkspaces", allWorkspacesOptions(uid));
       else watch("workspaces", myWorkspacesOptions(uid, ids));
     }
@@ -274,7 +286,7 @@ function recompute(): void {
   const errored = [memR, wsR, teamR, rolesR].find((r) => r?.status === "error");
   const loadError = errored ? MSG_LOAD : null;
   const memSettled = settled(memR);
-  const wsSettled = memSettled && (superAdmin ? settled(wsR) : ids.length === 0 || settled(wsR));
+  const wsSettled = memSettled && (everyWorkspace || pinned ? settled(wsR) : ids.length === 0 || settled(wsR));
   const teamSettled = !chosen || (settled(teamR) && settled(rolesR));
   const nowReady = memSettled && wsSettled && teamSettled && (bootstrapDone || workspaces.length > 0);
 
@@ -318,26 +330,29 @@ function applyBootstrap(r: OpOutcome<BootstrapResult>): void {
 function startReads(uid: string, superAdmin: boolean): void {
   readsStarted = true;
   watch("memberships", myMembershipsOptions(uid));
-  if (superAdmin) watch("allWorkspaces", allWorkspacesOptions(uid));
+  if (pinned) watch("workspaces", myWorkspacesOptions(uid, [pinned]));
+  else if (superAdmin) watch("allWorkspaces", allWorkspacesOptions(uid));
   watch("bell", bellOptions(uid));
   watch("team", teamOptions(chosen));
   watch("roles", rolesOptions(chosen));
   recompute();
 }
 
-async function begin(p: BlocksProfile): Promise<void> {
+async function begin(p: BlocksProfile, workspaceId: string | null): Promise<void> {
   const gen = ++generation;
   teardown();
   profile = p;
   sessionUid = p.userId;
+  pinned = workspaceId;
   bootstrapDone = false;
-  chosen = null;
+  chosen = pinned;
   tentative = false;
   resetWorkspaceStore(false);
   useWorkspaces.setState({ userId: p.userId, email: p.email.toLowerCase(), isSuperAdmin: !!p.isSuperAdmin, bootstrapPending: true });
   claimCacheFor(p.userId);
   removeLegacy(p.userId);
-  const stored = readStored(p.userId);
+  const stored = pinned ? null : readStored(p.userId);
+  if (pinned) forgetOtherWorkspaces(pinned);
   if (stored) {
     chosen = stored;
     tentative = false;
@@ -382,6 +397,7 @@ function onSession(): void {
     teardown();
     sessionUid = null;
     profile = null;
+    pinned = null;
     remembered = false;
     resetWorkspaceStore(true);
   } else if (s.profile.mustChangePassword) {
@@ -390,8 +406,9 @@ function onSession(): void {
     teardown();
     sessionUid = null;
     remembered = false;
-  } else if (s.profile.userId !== sessionUid) {
-    void begin(s.profile);
+  } else if (s.profile.userId !== sessionUid || (s.workspaceId ?? null) !== pinned) {
+    // A new person, or the server named (another) personal workspace: start over pinned to it.
+    void begin(s.profile, s.workspaceId ?? null);
   } else if (s.profile !== profile) {
     followProfile(s.profile);
   }
@@ -411,7 +428,7 @@ function followProfile(p: BlocksProfile): void {
   if (flipped) {
     // the super admin holds every platform permission; anyone else what their roles give, read again just below
     useWorkspaces.setState({ isSuperAdmin: superAdmin, email, platformPermissions: superAdmin ? [...PLATFORM_PERMISSIONS] : [] });
-    if (readsStarted && superAdmin && sessionUid) watch("allWorkspaces", allWorkspacesOptions(sessionUid));
+    if (readsStarted && superAdmin && !pinned && sessionUid) watch("allWorkspaces", allWorkspacesOptions(sessionUid));
     if (!superAdmin) void refreshAccess();
   } else if (store.email !== email) {
     useWorkspaces.setState({ email });
@@ -458,63 +475,11 @@ export function refreshAccess(): Promise<boolean> {
   return accessInflight;
 }
 
-/** Idempotent: removes the legacy session key and follows the session.
- *  When an OIDC session is active, skip workspace sync entirely — no me.bootstrap or data reads.
- *  Those calls target the MADP tenant and fail with an OIDC cross-tenant token. */
+/** Idempotent: removes the legacy session key and follows the session. */
 export function startWorkspaceSync(): void {
   if (started) return;
   started = true;
   removeLegacy();
-  // Check if OIDC session is active — skip workspace sync to avoid cross-tenant me.bootstrap calls
-  try {
-    const raw = globalThis.sessionStorage?.getItem("madp-oidc-session-v1");
-    if (raw) {
-      const data = JSON.parse(raw) as { expiresAtMs?: number };
-      if (data.expiresAtMs && data.expiresAtMs > Date.now()) {
-        // OIDC session active — fetch real workspaces from the data endpoint (uses service token on BFF)
-        const oidcData = JSON.parse(raw) as { accessToken?: string; profile?: Record<string, unknown>; expiresAtMs?: number };
-        const profile = oidcData.profile;
-        const userId = String(profile?.userId || "");
-        const email = String(profile?.email || "");
-        const displayName = String(profile?.displayName || email);
-        resetWorkspaceStore(false);
-        // Set ready immediately with a placeholder, then update when data arrives
-        const setWs = (wsId: string, wsName: string) => {
-          useWorkspaces.setState({
-            ready: true, isSuperAdmin: true, userId, email, workspaceId: wsId,
-            platformPermissions: [...PLATFORM_PERMISSIONS],
-            workspaces: [{ id: wsId, name: wsName, createdAt: new Date().toISOString(), role: "admin", roleKey: "admin", roleName: "Admin", status: "active", membershipId: userId, viaPlatform: false }],
-            members: [{ id: userId, workspaceId: wsId, name: displayName, email, role: "admin", status: "active", invitedAt: null, joinedAt: new Date().toISOString(), userId, membershipId: userId, roleKey: "admin", roleName: "Admin", permissions: [...WORKSPACE_PERMISSIONS], isCustomRole: false }],
-            team: [{ id: userId, workspaceId: wsId, name: displayName, email, role: "admin", status: "active", invitedAt: null, joinedAt: new Date().toISOString(), userId, membershipId: userId, roleKey: "admin", roleName: "Admin", permissions: [...WORKSPACE_PERMISSIONS], isCustomRole: false }],
-            me: { id: userId, workspaceId: wsId, name: displayName, email, role: "admin", status: "active", invitedAt: null, joinedAt: new Date().toISOString(), userId, membershipId: userId, roleKey: "admin", roleName: "Admin", permissions: [...WORKSPACE_PERMISSIONS], isCustomRole: false },
-          });
-        };
-        // Auto-resolve a workspace (internal implementation detail — users never see it).
-        // Fetch existing, or create one silently if none exists.
-        const headers: Record<string, string> = { "content-type": "application/json" };
-        if (oidcData.accessToken) headers.authorization = `Bearer ${oidcData.accessToken}`;
-        fetch("/api/data", {
-          method: "POST", credentials: "same-origin", headers,
-          body: JSON.stringify({ reads: [{ schema: "Workspace", fields: ["ItemId", "Name", "Status"], filter: [{ field: "Status", op: "eq", value: "active" }], sort: [{ field: "CreatedDate", dir: "desc" }], pageNo: 1, pageSize: 1 }] }),
-        }).then(r => r.json()).then(async (data: { results?: Array<{ ok: boolean; items: Array<{ ItemId: string; Name: string }> }> }) => {
-          const ws = data.results?.[0]?.items?.[0];
-          if (ws) { setWs(ws.ItemId, ws.Name); return; }
-          // No workspace — auto-create one via workspace.create
-          try {
-            const res = await fetch("/api/fn/workspace", {
-              method: "POST", credentials: "same-origin", headers,
-              body: JSON.stringify({ op: "workspace.create", requestId: crypto.randomUUID(), args: { name: "Workspace" } }),
-            });
-            const result = await res.json() as { ok?: boolean; data?: { workspace?: { ItemId?: string; Name?: string } } };
-            if (result.ok && result.data?.workspace?.ItemId) {
-              setWs(result.data.workspace.ItemId, result.data.workspace.Name || "Workspace");
-            } else { setWs("fallback", "Workspace"); }
-          } catch { setWs("fallback", "Workspace"); }
-        }).catch(() => setWs("fallback", "Workspace"));
-        return;
-      }
-    }
-  } catch { /* continue with normal sync */ }
   unsubscribeSession = useSession.subscribe(onSession);
   onSession();
 }
@@ -529,6 +494,7 @@ export function stopWorkspaceSync(): void {
   sessionUid = null;
   profile = null;
   chosen = null;
+  pinned = null;
   remembered = false;
   bootstrapDone = false;
   accessInflight = null;
@@ -559,6 +525,8 @@ export async function rebootstrap(): Promise<OpOutcome<BootstrapResult>> {
 /** Makes another of my workspaces the active one. The choice is a convenience; the row policies still decide access. */
 export async function switchWorkspace(id: string): Promise<OpOutcome> {
   const s = useWorkspaces.getState();
+  // Pinned to the personal workspace: there is nothing to switch to.
+  if (pinned) return id === pinned ? { ok: true, value: undefined } : { ok: false, error: MSG_NOT_IN_LIST };
   if (!sessionUid || !s.workspaces.some((w) => w.id === id)) return { ok: false, error: MSG_NOT_IN_LIST };
   chosen = id;
   tentative = false;

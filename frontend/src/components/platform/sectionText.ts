@@ -6,7 +6,7 @@ import type { PlatformGroup, PlatformSectionKey } from "@/domain/platformSection
 
 const LABEL: Readonly<Record<PlatformSectionKey, () => string>> = {
   "overview": () => t("platform.sections.overview.label", "Overview"),
-  "organizations": () => t("platform.sections.organizations.label", "Organizations"),
+  "organizations": () => t("platform.sections.organizations.label", "Accounts"),
   "people": () => t("platform.sections.people.label", "People"),
   "roles": () => t("platform.sections.roles.label", "Roles & permissions"),
   "plans": () => t("platform.sections.plans.label", "Plans"),
@@ -20,7 +20,7 @@ const LABEL: Readonly<Record<PlatformSectionKey, () => string>> = {
 
 const SUMMARY: Readonly<Record<PlatformSectionKey, () => string>> = {
   "overview": () => t("platform.sections.overview.summary", "What the platform spends, how busy the engine is, and what waits for you."),
-  "organizations": () => t("platform.sections.organizations.summary", "Every organization on the platform, its members and its roles."),
+  "organizations": () => t("platform.sections.organizations.summary", "Every account on the platform: its owner, plan and status."),
   "people": () => t("platform.sections.people.summary", "Everyone who can sign in, and the people waiting for an account."),
   "roles": () => t("platform.sections.roles.summary", "The roles people hold on the platform and what each one may do."),
   "plans": () => t("platform.sections.plans.summary", "The plans organizations choose from: price, monthly credit, human help and parallel work."),

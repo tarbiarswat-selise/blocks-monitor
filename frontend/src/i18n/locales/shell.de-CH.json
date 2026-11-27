@@ -18,7 +18,7 @@
     "untitledProject": "Projekt ohne Namen",
     "project": "Projekt",
     "organisation": "Organisation",
-    "label": "Workspace durchsuchen",
+    "label": "Ihre Projekte durchsuchen",
     "placeholderShort": "Suchen …",
     "placeholder": "Projekte und Kunden suchen …",
     "results": "Suchergebnisse",
@@ -38,10 +38,10 @@
   "storageFailed": "Dieser Browser speichert Ihre Anzeigeeinstellungen nicht.",
   "export": {
     "running": "Export läuft … {done} von {total} Datensatztypen",
-    "done": "Workspace exportiert",
+    "done": "Ihre Daten sind exportiert",
     "failed": "{message} Bitte versuchen Sie es erneut.",
-    "idle": "Workspace exportieren",
-    "couldNotExport": "Der Workspace konnte nicht exportiert werden."
+    "idle": "Ihre Daten exportieren",
+    "couldNotExport": "Ihre Daten konnten nicht exportiert werden."
   },
   "account": {
     "loadingRole": "Ihre Rolle wird geladen",
@@ -53,7 +53,16 @@
     "changePassword": "Passwort ändern",
     "signOutEverywhere": "Überall abmelden",
     "menuLabel": "Kontomenü",
-    "title": "Konto"
+    "title": "Konto",
+    "notReady": {
+      "loading": "Ihr Konto wird geladen",
+      "title": "Ihr Konto ist noch nicht bereit",
+      "text": "Wir richten Ihr Konto noch ein. Versuchen Sie es in einem Moment erneut.",
+      "retry": "Erneut versuchen",
+      "suspendedTitle": "Ihr Konto ist gesperrt",
+      "suspendedText": "Eine Plattform-Administration hat Ihr Konto gesperrt. Bitten Sie sie, die Sperre aufzuheben.",
+      "blocked": "Ihre E-Mail-Domain ist auf dieser Plattform nicht zugelassen. Wenden Sie sich an eine Plattform-Administration."
+    }
   },
   "titles": {
     "signIn": "Anmelden",
@@ -150,7 +159,10 @@
     "releasesEmpty": "Noch keine Releases. Jedes erscheint hier, sobald es live geht.",
     "openRelease": "Release von {project} öffnen",
     "notUsableYet": "noch nicht nutzbar",
-    "notYet": "Noch nicht"
+    "notYet": "Noch nicht",
+    "blocksProjects": "SELISE-Blocks-Projekte",
+    "blocksOpen": "{name} öffnen",
+    "blocksAll": "Alle {count} SELISE-Blocks-Projekte"
   },
   "projects": {
     "nameProblem": "Geben Sie einen Namen mit 1 bis 80 Zeichen ein.",
@@ -204,7 +216,20 @@
       "watchTitle": "Die Live-Ansicht des Builds"
     },
     "actionsFor": "Aktionen für {name}",
-    "rename": "Umbenennen"
+    "rename": "Umbenennen",
+    "blocksProject": "SELISE-Blocks-Projekt",
+    "blocksHeading": "SELISE-Blocks-Projekte",
+    "blocksLoadFailed": "Ihre SELISE-Blocks-Projekte konnten nicht geladen werden.",
+    "blocksRetry": "Erneut versuchen",
+    "blocksEmptyTitle": "Noch keine SELISE-Blocks-Projekte",
+    "blocksEmptyText": "Jedes Projekt, das Sie hier starten, erhält ein eigenes SELISE-Blocks-Projekt.",
+    "blocksUntitled": "Ohne Titel",
+    "blocksRepository": "Repository",
+    "blocksNoRepos": "Keine Repositories verbunden",
+    "blocksLinkedTo": "Factory-Projekt: {name}",
+    "blocksNotLinked": "Noch mit keinem Factory-Projekt verknüpft",
+    "blocksDetails": "Blocks-Details",
+    "blocksOpen": "Projekt öffnen"
   },
   "home": {
     "live": "Live",

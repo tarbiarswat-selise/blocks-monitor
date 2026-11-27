@@ -5,14 +5,11 @@ import {
   settleWrite, useSuspendWorkspace, useWorkspaceSummaries,
   type PlatformAccess, type WorkspaceRecord,
 } from "@/blocks/admin";
-import { workspaceGranterPermissions } from "@/domain/roles";
-import { WorkspaceRolesPanel } from "@/components/roles/WorkspaceRolesPanel";
-import { WorkspaceMembersPanel, memberStatusLabel } from "@/components/roles/WorkspaceMembersPanel";
+import { memberStatusLabel } from "@/components/roles/WorkspaceMembersPanel";
 import { AuditedChip } from "@/components/roles/AuditedChip";
 import { t, useT } from "@/i18n";
 
 const VIEW_PERMISSIONS = ["platform.workspaces.view", "platform.workspaces.manage", "platform.workspaceRoles.view"];
-const ROLES_VIEW_PERMISSIONS = ["platform.workspaceRoles.view", "platform.workspaces.manage"];
 
 const canSeeWorkspaces = (a: PlatformAccess) => a.isSuperAdmin || VIEW_PERMISSIONS.some((p) => a.permissions.includes(p));
 
@@ -77,11 +74,7 @@ export function WorkspaceDetail({ access, workspace, onBack }: { access: Platfor
   useEffect(() => { heading.current?.focus(); }, []);
 
   const canManage = access.isSuperAdmin || access.permissions.includes("platform.workspaces.manage");
-  const manageTip = canManage ? null : t("platform.admin.workspaces.manageTip", "You can look here. Changing this workspace needs a platform role that manages workspaces.");
-  const granterPermissions = workspaceGranterPermissions({
-    isSuperAdmin: access.isSuperAdmin, platformPermissions: access.permissions, memberPermissions: [], crossWorkspace: true,
-  });
-  const seeRoles = access.isSuperAdmin || ROLES_VIEW_PERMISSIONS.some((p) => access.permissions.includes(p));
+  const manageTip = canManage ? null : t("platform.admin.workspaces.manageTip", "You can look here. Changing this account needs a platform role that manages accounts.");
   const suspend = useSuspendWorkspace();
   const [suspendNote, setSuspendNote] = useState<{ ok: boolean; text: string } | null>(null);
   // suspending locks every member out at once: it is confirmed first, with an optional reason for the audit log
@@ -96,41 +89,37 @@ export function WorkspaceDetail({ access, workspace, onBack }: { access: Platfor
     setSuspendNote(r.ok
       ? { ok: true, text: isSuspended
         ? t("platform.admin.workspaces.resumed", "{name} is active again.", { name: workspace.Name })
-        : t("platform.admin.workspaces.suspended", "{name} is suspended. Its members lose access until it is resumed.", { name: workspace.Name }) }
+        : t("platform.admin.workspaces.suspended", "{name} is suspended. They lose access until it is resumed.", { name: workspace.Name }) }
       : { ok: false, text: r.error });
   };
-  const panel = { workspaceId: workspace.ItemId, workspaceName: workspace.Name, crossWorkspace: true, granterPermissions, canManage, manageTip };
 
   return (
     <div className="flex flex-col gap-4">
       <div className="flex flex-wrap items-center gap-3">
-        <Button size="sm" variant="ghost" icon={<ChevronLeft size={16} strokeWidth={1.75} />} onClick={onBack}>{t("platform.admin.workspaces.all", "All workspaces")}</Button>
+        <Button size="sm" variant="ghost" icon={<ChevronLeft size={16} strokeWidth={1.75} />} onClick={onBack}>{t("platform.admin.workspaces.all", "All accounts")}</Button>
         <h2 ref={heading} tabIndex={-1} className="font-display text-[20px] font-semibold outline-none [overflow-wrap:anywhere]">{workspace.Name}</h2>
         <AuditedChip />
         {canManage && (
           <Button size="sm" variant="secondary" className="sm:ml-auto" disabled={suspend.isPending || confirming}
             onClick={() => (isSuspended ? void onSuspend() : setConfirming(true))}>
-            {isSuspended ? t("platform.admin.workspaces.resume", "Resume workspace") : t("platform.admin.workspaces.suspend", "Suspend workspace")}
+            {isSuspended ? t("platform.admin.workspaces.resume", "Resume account") : t("platform.admin.workspaces.suspend", "Suspend account")}
           </Button>
         )}
       </div>
       {confirming && !isSuspended && (
         <div role="group" aria-label={t("platform.admin.workspaces.suspendName", "Suspend {name}", { name: workspace.Name })} className="flex flex-col gap-3 rounded-block bg-warning-soft px-4 py-3 text-[14px]">
-          <div className="font-medium [overflow-wrap:anywhere]">{t("platform.admin.workspaces.suspendQuestion", "Suspend {name}? Every member loses access until it is resumed.", { name: workspace.Name })}</div>
+          <div className="font-medium [overflow-wrap:anywhere]">{t("platform.admin.workspaces.suspendQuestion", "Suspend {name}? They lose access until it is resumed.", { name: workspace.Name })}</div>
           <Input value={reason} maxLength={300} onChange={(e) => setReason(e.target.value)} aria-label={t("platform.admin.workspaces.reason", "Reason (optional)")} placeholder={t("platform.admin.workspaces.reasonPlaceholder", "Reason (optional, kept in the audit log)")} />
           <div className="flex flex-wrap gap-2">
             <Button size="sm" variant="ghost" disabled={suspend.isPending} onClick={() => { setConfirming(false); setReason(""); }}>{t("platform.admin.workspaces.keepActive", "Keep it active")}</Button>
-            <Button size="sm" variant="danger" disabled={suspend.isPending} aria-busy={suspend.isPending} onClick={() => void onSuspend()}>{t("platform.admin.workspaces.suspend", "Suspend workspace")}</Button>
+            <Button size="sm" variant="danger" disabled={suspend.isPending} aria-busy={suspend.isPending} onClick={() => void onSuspend()}>{t("platform.admin.workspaces.suspend", "Suspend account")}</Button>
           </div>
         </div>
       )}
       {suspendNote && (suspendNote.ok
         ? <p role="status" className="text-[13px] text-ink2">{suspendNote.text}</p>
         : <p role="alert" className="text-[13px] text-danger">{suspendNote.text}</p>)}
-      <WorkspaceMembersPanel {...panel} />
-      {seeRoles
-        ? <WorkspaceRolesPanel {...panel} />
-        : <p className="text-[13px] text-ink3">{t("platform.admin.workspaces.rolesNeedRole", "Seeing this workspace's custom roles needs a platform role that includes them.")}</p>}
+      {manageTip && <p className="text-[13px] text-ink3">{manageTip}</p>}
     </div>
   );
 }

@@ -240,3 +240,8 @@ deploy.log
 
 # --- local architecture notes (never commit) ---
 doc/
+
+# MADP Factory: its source folders named "doc" and its Markdown docs/credits must be tracked
+!frontend/**/doc/
+!frontend/**/*.md
+!client/app/madp/**/doc/

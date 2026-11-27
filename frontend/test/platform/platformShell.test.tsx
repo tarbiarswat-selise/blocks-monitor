@@ -113,7 +113,7 @@ describe("the section navigation", () => {
     expect(at(">Organization<")).toBeLessThan(at(">Business<"));
     expect(at(">Business<")).toBeLessThan(at(">Operations<"));
     expect(at(">Operations<")).toBeLessThan(at(">System<"));
-    for (const label of ["Organizations", "People", "Roles &amp; permissions", "Plans", "Credits &amp; coupons", "Usage &amp; costs", "Engine &amp; capacity", "Model accounts", "Settings", "Audit"]) {
+    for (const label of ["Accounts", "People", "Roles &amp; permissions", "Plans", "Credits &amp; coupons", "Usage &amp; costs", "Engine &amp; capacity", "Model accounts", "Settings", "Audit"]) {
       expect(html).toContain(`>${label}<`);
     }
   });

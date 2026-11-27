@@ -41,7 +41,7 @@ vi.mock("../../src/blocks/workspaces/ops", async (orig) => ({
 }));
 
 import { useSession, type BlocksProfile } from "../../src/blocks/session";
-import { refreshAccess, startWorkspaceSync, stopWorkspaceSync } from "../../src/blocks/workspaces/sync";
+import { refreshAccess, startWorkspaceSync, stopWorkspaceSync, switchWorkspace } from "../../src/blocks/workspaces/sync";
 import { useWorkspaces } from "../../src/blocks/workspaces/store";
 import { meKeys } from "../../src/blocks/workspaces/queries";
 import { queryClient } from "../../src/blocks/queryClient";
@@ -99,7 +99,7 @@ beforeEach(() => {
 
 afterEach(() => {
   stopWorkspaceSync();
-  useSession.setState({ status: "restoring", profile: null, notice: null });
+  useSession.setState({ status: "restoring", profile: null, notice: null, workspaceId: undefined });
   queryClient.clear();
 });
 
@@ -204,5 +204,25 @@ describe("refreshAccess (me.access)", () => {
   it("reads nothing before the sign-in's own bootstrap or while signed out", async () => {
     expect(await refreshAccess()).toBe(false);
     expect(db.accessCalls).toBe(0);
+  });
+});
+
+describe("the personal workspace the session names (workspaceId from /api/auth/session)", () => {
+  it("pins the store to it: the only workspace listed and active, never every workspace, no switching", async () => {
+    db.rows.Membership.push({ ItemId: "m-2", WorkspaceId: "ws-b", UserId: "u-1", Email: "ada@example.org", DisplayName: "", RoleKey: "owner", Status: "active" });
+    startWorkspaceSync();
+    useSession.setState({ status: "signed-in", profile: { ...PROFILE, isSuperAdmin: true, roles: ["mf-user", "mf-super-admin"] }, notice: null, workspaceId: "ws-b" });
+    await vi.waitFor(() => {
+      const s = useWorkspaces.getState();
+      expect(s.ready && !s.bootstrapPending && s.me !== null).toBe(true);
+    });
+    await vi.waitFor(() => expect(ids()).toEqual(["ws-b"]));
+    expect(useWorkspaces.getState().workspaceId).toBe("ws-b");
+    // super admin: still every platform permission, but the platform's whole workspace list is not read
+    expect(useWorkspaces.getState().platformPermissions).toEqual([...PLATFORM_PERMISSIONS]);
+    expect(observers([...meKeys.workspaces("u-1"), "all"])).toBe(0);
+    expect(await switchWorkspace("ws-a")).toMatchObject({ ok: false });
+    expect(await switchWorkspace("ws-b")).toMatchObject({ ok: true });
+    expect(useWorkspaces.getState().workspaceId).toBe("ws-b");
   });
 });

@@ -7,6 +7,7 @@ import { recoverUnauthorized } from "../client";
 import { toBlocksError } from "./errors";
 import { noteReadFreshness } from "./freshness";
 import { hostedLoginEnabled } from "../config";
+import { getActiveProjectTenant } from "../activeProject";
 
 export interface DataRead {
   schema: string;
@@ -120,42 +121,9 @@ export function createDataTransport(o: {
 
   async function post(reads: DataRead[]): Promise<Response> {
     const headers: Record<string, string> = { "content-type": "application/json" };
-    // OIDC session token or genesis-os token for BFF auth
-    try {
-      const { getOidcAccessToken } = await import("../oidcSession");
-      const oidcToken = getOidcAccessToken();
-      if (oidcToken) headers.authorization = `Bearer ${oidcToken}`;
-    } catch { /* ignore */ }
-    if (!headers.authorization) {
-      try {
-        const store = (window as unknown as Record<string, unknown>).__GENESIS_AUTH_STORE__;
-        if (store && typeof store === "object" && "getState" in store) {
-          const token = (store as { getState: () => Record<string, unknown> }).getState().accessToken as string | undefined;
-          if (token) headers.authorization = `Bearer ${token}`;
-        }
-      } catch { /* ignore */ }
-    }
-    // OIDC session handling
-    try {
-      const oidc = sessionStorage.getItem("madp-oidc-session-v1");
-      if (oidc) {
-        const inMadpProject = typeof window !== "undefined" && /^\/p\/[^/]+/.test(window.location.pathname);
-        if (!inMadpProject) {
-          // Not on an MADP project page — only send project tenant for Blocks project pages
-          try {
-            const { getActiveProjectTenant } = await import("../activeProject");
-            const pt = getActiveProjectTenant();
-            if (pt) headers["x-blocks-project-tenant"] = pt;
-          } catch { /* ignore */ }
-          // If no active project, suppress the read entirely
-          if (!headers["x-blocks-project-tenant"]) {
-            const emptyResults = reads.map(() => ({ ok: true, items: [], totalCount: 0, pageNo: 1, pageSize: 10, hasNextPage: false }));
-            return new Response(JSON.stringify({ results: emptyResults }), { status: 200, headers: { "content-type": "application/json" } });
-          }
-        }
-        // On MADP project pages (/p/:id/*): NEVER send project tenant — use shared MADP tenant
-      }
-    } catch { /* continue */ }
+    // On a Blocks project page the reads are that project's own tenant data; everywhere else the server uses the Factory's.
+    const projectTenant = getActiveProjectTenant();
+    if (projectTenant) headers["x-blocks-project-tenant"] = projectTenant;
     return o.fetch(DATA_ENDPOINT, {
       method: "POST",
       headers,

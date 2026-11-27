@@ -3,12 +3,12 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { buildBatchQuery, splitBatchAnswer } from "../../functions/_lib/batch.ts";
 import type { FunctionHandler } from "../../functions/_lib/types.ts";
 import { createAuthMiddleware, createSignupDeps } from "../fnHost/authRoutes.ts";
-import { profileFrom } from "../fnHost/iamAuth.ts";
+import type { IamAuth } from "../fnHost/iamAuth.ts";
 import { createSignupFlows } from "../fnHost/signup.ts";
 import { createBlocksSignupBackend } from "./signup.ts";
 import { createDataLimiter, createLoginLimiter, createIpLimiter } from "../fnHost/loginLimiter.ts";
-import { createFnMiddleware, readBody, SECURITY_HEADERS } from "../fnHost/middleware.ts";
-import { liveS1Catalog, validateDataRequest, type ValidRead } from "../fnHost/dataRead.ts";
+import { createFnMiddleware, readBody, SECURITY_HEADERS, transientVerifyError } from "../fnHost/middleware.ts";
+import { liveS1Catalog, validateDataRequest, type S1Catalog, type ValidRead } from "../fnHost/dataRead.ts";
 import type { CallerOp, CallerReads } from "../api/brief/access.ts";
 import type { ReadingLoader } from "../api/brief/builder.ts";
 import { parsePublishedReading, type PublishedReading } from "../api/extraction/process.ts";
@@ -21,9 +21,10 @@ import { utilitiesBaseOf } from "../../src/domain/blocksUtilities.ts";
 import { createPublicPlansHandler } from "../fnHost/publicPlans.ts";
 import { createPublicI18nHandler } from "../fnHost/publicI18n.ts";
 import { UILM_LANGUAGE } from "../../src/i18n/modules.ts";
-import { randomUUID } from "node:crypto";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import type { FnContext } from "../fnHost/verifyToken.ts";
 import { createBlocksIam } from "./iam.ts";
+import { createOidc, OidcRejected, unverifiedClaims, type OidcClaims } from "./oidc.ts";
 import * as iamAdmin from "../iam/iamAdmin.ts";
 import { createBlocksSessions, sessionStoreFile, sessionStoreKey } from "./sessions.ts";
 import { createGithubIntegration } from "./github.ts";
@@ -97,9 +98,41 @@ export function createBlocksHost(o: {
   // IAM administration (roles, permissions, organizations, access) on this host's service identity.
   if (configured) iamAdmin.configureIamAdmin(env);
   const iam = createBlocksIam(env);
+  // Blocks developer IAM (OIDC): people sign in there; their tokens are verified here against its JWKS.
+  const iamXBlocksKey = o.env.BLOCKS_X_BLOCKS_KEY || "";
+  const oidcBase = (o.env.VITE_BLOCKS_OIDC_URL || "").replace(/\/+$/, "");
+  const oidcClientId = o.env.VITE_BLOCKS_OIDC_CLIENT_ID || "";
+  const listEnv = (v: string | undefined) => (v ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  const oidc = oidcBase && iamXBlocksKey && oidcClientId ? createOidc({
+    baseUrl: oidcBase, xBlocksKey: iamXBlocksKey, clientId: oidcClientId, appOrigin: o.appOrigin,
+    audiences: listEnv(o.env.MF_OIDC_AUDIENCES), issuers: listEnv(o.env.MF_OIDC_ISSUER),
+    ...(o.env.MF_OIDC_DISCOVERY_URL ? { discoveryUrl: o.env.MF_OIDC_DISCOVERY_URL } : {}),
+    warn: (line) => console.warn(line),
+  }) : null;
+  /** A token THIS server holds (or was handed) belongs to the OIDC IAM unless it names the Factory tenant. Routing only:
+   *  every token is then verified on its own path (JWKS for OIDC, the Factory IAM for Factory tokens). */
+  const isOidcToken = (token: string): boolean => {
+    const t = unverifiedClaims(token)?.tenant_id;
+    return typeof t !== "string" || t !== env.tenant;
+  };
+  /** Refresh: OIDC sessions at the OIDC IAM's token endpoint, Factory sessions at the Factory IAM. A refusal ends the session. */
+  const refresher: Pick<IamAuth, "refresh"> = {
+    async refresh(t) {
+      const accessToken = (t as { accessToken?: unknown }).accessToken;
+      if (typeof accessToken !== "string" || !isOidcToken(accessToken)) return iam.refresh(t);
+      if (!oidc) return { ok: false, refused: true };
+      const r = await oidc.refresh(t.refreshToken);
+      if (!r.ok) return r;
+      try {
+        const claims = await oidc.verify(r.tokens.accessToken);
+        return { ok: true, tokens: { accessToken: r.tokens.accessToken, refreshToken: r.tokens.refreshToken || t.refreshToken,
+          expiresAtMs: Math.min(Date.now() + r.tokens.expiresInSec * 1000, claims.exp * 1000), userId: claims.sub } };
+      } catch (e) { return { ok: false, refused: e instanceof OidcRejected }; }
+    },
+  };
   // Sessions survive a dev-server restart: an encrypted store under ~/.config/madp-factory/, keyed from the service secret.
   const sessionKey = sessionStoreKey(env.clientSecret, env.tenant);
-  const sessions = createBlocksSessions(iam, Date.now, sessionKey ? {
+  const sessions = createBlocksSessions(refresher, Date.now, sessionKey ? {
     file: sessionStoreFile(o.appOrigin), key: sessionKey,
     warn: (reason) => { console.warn(`[blocks-sessions] ${reason}`); },
   } : undefined);
@@ -131,74 +164,147 @@ export function createBlocksHost(o: {
     const m = /^Bearer\s+(\S+)$/i.exec(value ?? "");
     return m ? m[1] : null;
   }
-
-  /** Decode a JWT's payload without calling iam.me() — works for cross-tenant OIDC tokens.
-   *  Returns the userId or null if the token is malformed/expired. */
-  function userIdFromJwt(token: string): string | null {
-    try {
-      const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;
-      const exp = typeof payload.exp === "number" ? payload.exp : 0;
-      if (exp > 0 && exp * 1000 < Date.now()) return null; // expired
-      return String(payload.user_id || payload.sub || "") || null;
-    } catch { return null; }
+  /** Initial platform super admins (MF_PLATFORM_SUPER_ADMIN_EMAILS); every other OIDC user is a normal user (mf-user)
+   *  whose platform permissions come from the existing PlatformRoleAssignment rows (by user id). */
+  const superAdminEmails = new Set(listEnv(o.env.MF_PLATFORM_SUPER_ADMIN_EMAILS).map((e) => e.toLowerCase()));
+  type Profile = { email: string; firstName: string; lastName: string; displayName: string };
+  const profiles = new Map<string, Profile & { at: number }>();
+  const PROFILE_TTL_MS = 30 * 60_000;
+  function rememberProfile(userId: string, p: Profile) {
+    profiles.delete(userId);
+    profiles.set(userId, { ...p, at: Date.now() });
+    if (profiles.size > 5000) profiles.delete(profiles.keys().next().value!);
   }
-
-  /** Resolve the caller's identity: Bearer token first (OIDC), then BFF session cookie. */
-  const session = async (req: IncomingMessage, res: ServerResponse) => {
-    // Check Bearer token first — avoids stale session cookie issues after server restart
-    const bearer = bearerTokenOf(req);
-    if (bearer) {
-      const userId = userIdFromJwt(bearer);
-      if (userId) return { state: "ok" as const, accessToken: bearer, userId };
+  /** Email and names: the token's claims, else the IAM's userinfo (cached per user). */
+  async function oidcProfile(claims: OidcClaims, token: string): Promise<Profile> {
+    const fromToken: Profile = { email: claims.email, firstName: claims.firstName, lastName: claims.lastName, displayName: claims.displayName };
+    if (claims.email) { rememberProfile(claims.sub, fromToken); return fromToken; }
+    const hit = profiles.get(claims.sub);
+    if (hit && Date.now() - hit.at < PROFILE_TTL_MS) return hit;
+    const info = oidc ? await oidc.userinfo(token).catch(() => null) : null;
+    if (info && (!info.sub || info.sub === claims.sub) && info.email) {
+      const p = { email: info.email, firstName: info.firstName || claims.firstName, lastName: info.lastName || claims.lastName, displayName: info.displayName || claims.displayName };
+      rememberProfile(claims.sub, p);
+      return p;
     }
-    // Fall back to BFF session cookie
-    const result = await sessions.read(req, res);
-    if (result.state === "ok") return { state: "ok" as const, accessToken: result.session.accessToken, userId: result.session.userId };
-    return result;
-  };
+    return hit ?? fromToken;
+  }
+  const appDomain = new URL(o.appOrigin).hostname;
+  /** The verified caller as the functions see them. The Factory tenant is always the data tenant. */
   const verify = async (token: string): Promise<FnContext> => {
-    // Try MADP IAM first; if it rejects (cross-tenant OIDC token), decode the JWT directly
-    try {
+    if (!isOidcToken(token)) {
+      // A Factory-tenant token: the Factory IAM verifies it (errors propagate: refused → 401, outage → 503).
       const user = await iam.me(token);
       const nameParts = [user.firstName, user.lastName].filter(Boolean);
-      return { tenantId: env.tenant, userId: user.itemId, email: user.email, roles: user.roles, permissions: user.permissions,
-        organizationId: user.organizationId || "default", isAuthenticated: true, impersonated: false, applicationDomain: new URL(o.appOrigin).hostname,
+      return { tenantId: env.tenant ?? "", userId: user.itemId, email: user.email, roles: user.roles, permissions: user.permissions,
+        organizationId: user.organizationId || "default", isAuthenticated: true, impersonated: false, applicationDomain: appDomain,
         identitySource: "iam", displayName: user.displayName || nameParts.join(" ").trim() };
-    } catch {
-      // Cross-tenant OIDC token: decode JWT claims. Grant full MADP access (mf-super-admin) since
-      // the user authenticated through Blocks IAM — role mapping is the OIDC tenant's responsibility.
-      const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;
-      const userId = String(payload.user_id || payload.sub || "");
-      if (!userId) throw new Error("verify");
-      const exp = typeof payload.exp === "number" ? payload.exp : 0;
-      if (exp > 0 && exp * 1000 < Date.now()) throw new Error("verify");
-      const email = String(payload.email || "");
-      const firstName = String(payload.given_name || payload.firstName || "");
-      const lastName = String(payload.family_name || payload.lastName || "");
-      return { tenantId: env.tenant, userId, email, roles: ["mf-super-admin", "mf-user"], permissions: [],
-        organizationId: String(payload.org_id || "default"), isAuthenticated: true, impersonated: false, applicationDomain: new URL(o.appOrigin).hostname,
-        identitySource: "iam", displayName: `${firstName} ${lastName}`.trim() || email };
     }
+    if (!oidc) throw new Error("verify");
+    let claims: OidcClaims;
+    try { claims = await oidc.verify(token); }
+    catch (e) { if (e instanceof OidcRejected) throw new Error("oidc_rejected"); throw e; }
+    const p = await oidcProfile(claims, token);
+    const isSuper = Boolean(p.email) && superAdminEmails.has(p.email);
+    return { tenantId: env.tenant ?? "", userId: claims.sub, email: p.email, roles: isSuper ? ["mf-user", "mf-super-admin"] : ["mf-user"],
+      permissions: [], organizationId: "default", isAuthenticated: true, impersonated: false, applicationDomain: appDomain,
+      identitySource: "iam", displayName: p.displayName || p.email };
+  };
+  type Caller = { kind: "oidc" | "factory"; token: string; sid: string | null; context: FnContext; expiresAtMs: number };
+  type CallerLookup = { state: "ok"; caller: Caller } | { state: "none" | "invalid" | "unavailable" };
+  /** The one way every route resolves the caller: the server session (mf_session) first, else a verified Bearer token. */
+  async function resolveCaller(req: IncomingMessage, res: ServerResponse): Promise<CallerLookup> {
+    const current = await sessions.read(req, res);
+    if (current.state === "unavailable") return { state: "unavailable" };
+    let token: string;
+    let sid: string | null = null;
+    if (current.state === "ok") { token = current.session.accessToken; sid = current.session.sid; }
+    else {
+      const bearer = bearerTokenOf(req);
+      if (!bearer) return { state: "none" };
+      token = bearer;
+    }
+    let context: FnContext;
+    try { context = await verify(token); }
+    catch (e) {
+      if (transientVerifyError(e)) return { state: "unavailable" };
+      if (sid) sessions.end(req, res);
+      return { state: "invalid" };
+    }
+    if (current.state === "ok" && context.userId !== current.session.userId) { sessions.end(req, res); return { state: "invalid" }; }
+    const exp = unverifiedClaims(token)?.exp;
+    const expiresAtMs = current.state === "ok" ? current.session.expiresAtMs : typeof exp === "number" ? exp * 1000 : Date.now();
+    return { state: "ok", caller: { kind: isOidcToken(token) ? "oidc" : "factory", token, sid, context, expiresAtMs } };
+  }
+  /** The fn middleware's token source: the same resolution (its verify() then runs on the token it returns). */
+  const session = async (req: IncomingMessage, res: ServerResponse) => {
+    const r = await resolveCaller(req, res);
+    if (r.state === "ok") return { state: "ok" as const, accessToken: r.caller.token, userId: r.caller.context.userId };
+    return { state: r.state === "unavailable" ? "unavailable" as const : "none" as const };
+  };
+  /** The env every function dispatch made by this host gets: the Factory tenant, never a header's tenant. */
+  const fnEnv = () => ({ BLOCKS_API_URL: o.apiOrigin, BLOCKS_TENANT: env.tenant ?? "", SVC_CLIENT_ID: env.clientId, SVC_CLIENT_SECRET: env.clientSecret,
+    ...(o.env.MF_FACTORY_DESIGN_WORKER_ID ? { FACTORY_DESIGN_WORKER_ID: o.env.MF_FACTORY_DESIGN_WORKER_ID } : {}),
+    ...(o.env.MF_FIGMA_DESIGN_WORKER_ID ? { FIGMA_DESIGN_WORKER_ID: o.env.MF_FIGMA_DESIGN_WORKER_ID } : {}),
+    ...(o.env.MF_EXTRACTION_WORKER_ID ? { EXTRACTION_WORKER_ID: o.env.MF_EXTRACTION_WORKER_ID } : {}),
+    ...(o.env.MF_BLOCKS_UTILITIES_BASE ? { BLOCKS_UTILITIES_BASE: o.env.MF_BLOCKS_UTILITIES_BASE } : {}) });
+  let callSeq = 0;
+  async function dispatchAs(name: BlocksFunctionName, context: FnContext, op: string, args: unknown, requestId: string = randomUUID()) {
+    const router = await o.loadRouter(name);
+    const answer = await router.dispatch(
+      { method: "POST", path: `/${name}`, query: {}, headers: {}, body: { op, args, requestId } },
+      { context, env: fnEnv(), run: { id: `host-${name}-${++callSeq}`, attempt: 1 } },
+    );
+    const body = answer.body as { ok?: boolean; data?: unknown; error?: { code?: unknown } };
+    return { statusCode: answer.statusCode, ok: answer.statusCode < 400 && body?.ok === true, data: body?.data, code: typeof body?.error?.code === "string" ? body.error.code : "failed" };
+  }
+  /** No workspaces for people: each OIDC user has exactly one personal workspace (a real Workspace + owner Membership,
+   *  made through workspace.create so every membership check, stamp, audit and sign-up credit is the normal one). The
+   *  create's requestId is derived from the user id, so a retry or a race replays the same create. */
+  const personal = new Map<string, { at: number; workspaceId: string }>();
+  const personalPending = new Map<string, Promise<string | null>>();
+  async function ensurePersonalWorkspace(context: FnContext): Promise<string | null> {
+    const uid = context.userId;
+    const hit = personal.get(uid);
+    if (hit && Date.now() - hit.at < 5 * 60_000) return hit.workspaceId;
+    let pending = personalPending.get(uid);
+    if (!pending) {
+      pending = (async () => {
+        const boot = await dispatchAs("workspace", context, "me.bootstrap", {});
+        const list = boot.ok && boot.data && typeof boot.data === "object" ? (boot.data as { workspaces?: unknown }).workspaces : null;
+        const rows = Array.isArray(list) ? list as { workspaceId?: unknown; roleKey?: unknown }[] : [];
+        const own = rows.find((w) => w.roleKey === "owner") ?? rows[0];
+        let workspaceId = own && typeof own.workspaceId === "string" ? own.workspaceId : "";
+        if (!workspaceId) {
+          if (!boot.ok && boot.statusCode >= 500) return null;
+          const requestId = `pw-${createHash("sha256").update(`personal-workspace:${uid}`).digest("hex").slice(0, 40)}`;
+          const made = await dispatchAs("workspace", context, "workspace.create", { name: "Personal workspace" }, requestId);
+          const ws = made.ok && made.data && typeof made.data === "object" ? (made.data as { workspace?: { ItemId?: unknown; WorkspaceId?: unknown } }).workspace : null;
+          workspaceId = ws ? String(ws.WorkspaceId && !String(ws.WorkspaceId).startsWith("pending:") ? ws.WorkspaceId : ws.ItemId ?? "") : "";
+          if (!workspaceId) { console.warn(`[workspace] personal workspace not made (${made.code})`); return null; }
+        }
+        personal.set(uid, { at: Date.now(), workspaceId });
+        if (personal.size > 5000) personal.delete(personal.keys().next().value!);
+        return workspaceId;
+      })().finally(() => personalPending.delete(uid));
+      personalPending.set(uid, pending);
+    }
+    return pending;
+  }
+  const profileOf = (context: FnContext) => {
+    const p = profiles.get(context.userId);
+    return { userId: context.userId, email: context.email, firstName: p?.firstName ?? "", lastName: p?.lastName ?? "",
+      displayName: context.displayName || context.email, roles: [...context.roles], permissions: [...context.permissions],
+      isSuperAdmin: context.roles.includes("mf-super-admin") };
   };
   const key = githubTokenKey(o.env.MF_GITHUB_TOKEN_KEY);
-  console.log("[github] config:", { hasKey: !!key, clientId: !!o.env.GITHUB_CLIENT_ID, clientSecret: !!o.env.GITHUB_CLIENT_SECRET });
   const github = key && o.env.GITHUB_CLIENT_ID && o.env.GITHUB_CLIENT_SECRET ? createGithubIntegration({
     origin: o.appOrigin, clientId: o.env.GITHUB_CLIENT_ID, clientSecret: o.env.GITHUB_CLIENT_SECRET,
     store: createGithubStore(o.env, o.apiOrigin, key),
     identity: async (req, res) => {
-      const current = await sessions.read(req, res);
-      if (current.state === "ok") {
-        // Use JWT decode (works for cross-tenant OIDC tokens too)
-        const uid = userIdFromJwt(current.session.accessToken);
-        if (!uid) return null;
-        return { userId: uid, sid: current.session.sid };
-      }
-      // Fall back to Bearer token (OIDC or genesis-os)
-      const bearer = bearerTokenOf(req);
-      if (!bearer) return null;
-      const uid = userIdFromJwt(bearer);
-      if (!uid) return null;
-      return { userId: uid, sid: `bearer-${uid}` };
+      const r = await resolveCaller(req, res);
+      if (r.state !== "ok") return null;
+      return { userId: r.caller.context.userId, sid: r.caller.sid ?? `bearer-${r.caller.context.userId}` };
     },
   }) : null;
   // Background work (the project purge) yields while a person's request runs.
@@ -269,45 +375,20 @@ export function createBlocksHost(o: {
     if (hasGlobalError && reads.length > 1) parts = await isolateReads();
     return parts;
   }
-  /** The server's own reads as the signed-in caller (the brief routes): the same session, IAM and catalogue checks as
-   *  POST /api/data, so a person only ever gets rows their own token may read. */
+  /** The server's own reads as the signed-in caller (the brief routes): the same caller resolution, scoping and
+   *  catalogue checks as POST /api/data, so a person only ever gets rows they may read. */
   const callerLimit = createIpLimiter({ limit: 240, windowMs: 60_000 });
   const readAsCaller: CallerReads = async (req, res, reads) => {
     const headerHost = String(req.headers[":authority"] ?? req.headers.host ?? "");
     if (headerHost !== expectedHost || (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin")) return { ok: false, status: 403 };
     if (!callerLimit.take(req.socket.remoteAddress ?? "").ok) return { ok: false, status: 429 };
-    // Try session cookie first, then Bearer token from the Blocks shell
-    let accessToken: string;
-    const current = await sessions.read(req, res);
-    if (current.state === "ok") {
-      accessToken = current.session.accessToken;
-      // Validate: JWT decode (works for cross-tenant OIDC tokens too)
-      if (!userIdFromJwt(accessToken)) {
-        sessions.end(req, res);
-        return { ok: false, status: 401 };
-      }
-    } else {
-      const bearer = bearerTokenOf(req);
-      if (!bearer) return { ok: false, status: current.state === "unavailable" ? 503 : 401 };
-      const uid = userIdFromJwt(bearer);
-      if (!uid) return { ok: false, status: 401 };
-      accessToken = bearer;
-    }
-    const parsed = validateDataRequest({ reads }, catalog());
-    if (!parsed.ok) return { ok: false, status: 400 };
-    // Cross-tenant OIDC token: use service token for data access
-    let sdkTokenR = accessToken;
+    const r = await resolveCaller(req, res);
+    if (r.state !== "ok") return { ok: false, status: r.state === "unavailable" ? 503 : 401 };
+    const plan = await planReads(r.caller, { reads }, null);
+    if (!plan.ok) return { ok: false, status: plan.status };
     try {
-      const payload = JSON.parse(Buffer.from(accessToken.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;
-      const tokenTenant = String(payload.tenant_id || "");
-      if (tokenTenant && tokenTenant !== env.tenant && svcTokens) {
-        sdkTokenR = await svcTokens.token();
-      }
-    } catch { /* use original */ }
-    const sdk = createBlocksClient({ apiUrl: env.apiUrl, xBlocksKey: env.tenant, accessToken: sdkTokenR, fetch: fetchWithTimeout(DATA_CALL_TIMEOUT_MS) });
-    try {
-      const parts = await runReads(sdk, parsed.reads);
-      return { ok: true, userId: current.session.userId, results: parts.map((part) => (part.ok ? { ok: true as const, items: part.items, totalCount: part.totalCount } : { ok: false as const })) };
+      const results = await plan.run();
+      return { ok: true, userId: r.caller.context.userId, results: results.map((part) => (part.ok ? { ok: true as const, items: part.items, totalCount: part.totalCount } : { ok: false as const })) };
     } catch (error) {
       return { ok: false, status: error instanceof BlocksApiError && error.status === 401 ? 401 : 503 };
     }
@@ -359,43 +440,14 @@ export function createBlocksHost(o: {
   };
   /** One op of the project function as the signed-in caller: the same router, permission checks, stamps and audit as
    *  POST /api/fn/project (the brief routes write people's decisions through it). */
-  let callSeq = 0;
   const callProjectOp: CallerOp = async (req, res, op, args) => {
     const headerHost = String(req.headers[":authority"] ?? req.headers.host ?? "");
     if (headerHost !== expectedHost || (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin")) return { ok: false, status: 403, code: "forbidden" };
-    // Try session cookie first, then Bearer token from the Blocks shell
-    let accessToken: string;
-    const current = await sessions.read(req, res);
-    if (current.state === "ok") {
-      accessToken = current.session.accessToken;
-    } else {
-      const bearer = bearerTokenOf(req);
-      if (!bearer) return { ok: false, status: current.state === "unavailable" ? 503 : 401, code: "unauthenticated" };
-      const uid = userIdFromJwt(bearer);
-      if (!uid) return { ok: false, status: 401, code: "unauthenticated" };
-      accessToken = bearer;
-    }
-    let context: FnContext;
-    try { context = await verify(accessToken); }
-    catch (error) {
-      const status = error && typeof error === "object" && "status" in error ? (error as { status?: unknown }).status : null;
-      return { ok: false, status: status === 401 || status === 403 ? 401 : 503, code: "unauthenticated" };
-    }
-    const router = await o.loadRouter("project");
-    const answer = await router.dispatch(
-      { method: "POST", path: "/project", query: {}, headers: {}, body: { op, args, requestId: randomUUID() } },
-      {
-        context,
-        env: { BLOCKS_API_URL: o.apiOrigin, BLOCKS_TENANT: env.tenant, SVC_CLIENT_ID: env.clientId, SVC_CLIENT_SECRET: env.clientSecret,
-          ...(o.env.MF_FACTORY_DESIGN_WORKER_ID ? { FACTORY_DESIGN_WORKER_ID: o.env.MF_FACTORY_DESIGN_WORKER_ID } : {}),
-          ...(o.env.MF_FIGMA_DESIGN_WORKER_ID ? { FIGMA_DESIGN_WORKER_ID: o.env.MF_FIGMA_DESIGN_WORKER_ID } : {}),
-          ...(o.env.MF_EXTRACTION_WORKER_ID ? { EXTRACTION_WORKER_ID: o.env.MF_EXTRACTION_WORKER_ID } : {}) },
-        run: { id: `host-brief-${++callSeq}`, attempt: 1 },
-      },
-    );
-    const body = answer.body as { ok?: boolean; data?: unknown; error?: { code?: unknown } };
-    if (answer.statusCode < 400 && body?.ok === true) return { ok: true, data: body.data };
-    return { ok: false, status: answer.statusCode >= 400 ? answer.statusCode : 500, code: typeof body?.error?.code === "string" ? body.error.code : "failed" };
+    const r = await resolveCaller(req, res);
+    if (r.state !== "ok") return { ok: false, status: r.state === "unavailable" ? 503 : 401, code: "unauthenticated" };
+    const answer = await dispatchAs("project", r.caller.context, op, args);
+    if (answer.ok) return { ok: true, data: answer.data };
+    return { ok: false, status: answer.statusCode >= 400 ? answer.statusCode : 500, code: answer.code };
   };
   function send(res: ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}) {
     res.statusCode = status;
@@ -406,238 +458,259 @@ export function createBlocksHost(o: {
   /** 429 with how long to wait (the browser's read path pauses that long instead of asking again at once). */
   const tooMany = (res: ServerResponse, verdict: { ok: false; retryAfterS: number }) =>
     send(res, 429, { ok: false }, { "retry-after": String(verdict.retryAfterS) });
+  const hostOk = (req: IncomingMessage) => String(req.headers[":authority"] ?? req.headers.host ?? "") === expectedHost
+    && (!req.headers["sec-fetch-site"] || req.headers["sec-fetch-site"] === "same-origin");
+  /** The BFF's same-origin rule for a write: our host, our Origin, a JSON body. */
+  const writeOk = (req: IncomingMessage) => hostOk(req) && req.headers.origin === o.appOrigin
+    && String(req.headers["content-type"] ?? "").startsWith("application/json");
+  async function jsonBody(req: IncomingMessage, max = 100_000): Promise<{ ok: true; value: unknown } | { ok: false; status: number }> {
+    const raw = await readBody(req, max, 10_000);
+    if (typeof raw === "string") return { ok: false, status: raw === "timeout" ? 408 : 413 };
+    try { return { ok: true, value: JSON.parse(raw.toString("utf8")) }; } catch { return { ok: false, status: 400 }; }
+  }
+  const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+  const text = (v: unknown): string => (typeof v === "string" ? v : "");
+
+  // Factory-tenant reads for OIDC callers run with the service identity, so they are scoped here: a schema that holds
+  // secrets is never readable, a row is readable when the caller is among its ReaderIds (the row-level read model every
+  // workspace row carries) or, for per-person rows, when it is the caller's own (UserId). Super admins read the
+  // platform unscoped, except the secret schemas and fields.
+  const DENIED_SCHEMAS = new Set(["GithubConnection", "AiAccount"]);
+  const DENIED_FIELDS: Record<string, readonly string[]> = { Payment: ["ProviderRef"] };
+  const OPEN_SCHEMAS = new Set(["Plan"]);
+  function scopeOidcRead(raw: unknown, context: FnContext, cat: S1Catalog): unknown | null {
+    if (!isRecord(raw)) return null;
+    const schema = text(raw.schema);
+    if (DENIED_SCHEMAS.has(schema)) return null;
+    const used = new Set<string>([
+      ...(Array.isArray(raw.fields) ? raw.fields.map(String) : []),
+      ...(Array.isArray(raw.filter) ? raw.filter.map((c) => text(isRecord(c) ? c.field : "")) : []),
+      ...(Array.isArray(raw.sort) ? raw.sort.map((s) => text(isRecord(s) ? s.field : "")) : []),
+    ]);
+    if ((DENIED_FIELDS[schema] ?? []).some((name) => used.has(name))) return null;
+    if (context.roles.includes("mf-super-admin") || OPEN_SCHEMAS.has(schema)) return raw;
+    const known = cat.get(schema);
+    if (!known) return null;
+    const filter = Array.isArray(raw.filter) ? raw.filter : [];
+    if (known.has("ReaderIds")) return { ...raw, filter: [...filter, { field: "ReaderIds", op: "eq", value: context.userId }] };
+    if (known.has("UserId")) return { ...raw, filter: [...filter, { field: "UserId", op: "eq", value: context.userId }] };
+    return null;
+  }
+  type ReadPart = Awaited<ReturnType<typeof runReads>>[number];
+  /** Validates a { reads } body for this caller and says how to run it: with the caller's own token on a Blocks project
+   *  tenant (Blocks enforces) or for a Factory-tenant token (the gateway enforces); for an OIDC caller on the Factory
+   *  tenant with the service identity, scoped by scopeOidcRead (a refused read answers ok:false in its slot). */
+  async function planReads(caller: Caller, body: unknown, projectTenant: string | null):
+    Promise<{ ok: true; reads: ValidRead[]; run: () => Promise<ReadPart[]> } | { ok: false; status: number }> {
+    const cat = catalog();
+    const parsed = validateDataRequest(body, cat);
+    if (!parsed.ok) return { ok: false, status: 400 };
+    if (projectTenant || caller.kind === "factory") {
+      const sdk = createBlocksClient({ apiUrl: env.apiUrl, xBlocksKey: projectTenant ?? env.tenant, accessToken: caller.token, fetch: fetchWithTimeout(DATA_CALL_TIMEOUT_MS) });
+      return { ok: true, reads: parsed.reads, run: () => runReads(sdk, parsed.reads) };
+    }
+    if (!svcTokens) return { ok: false, status: 503 };
+    const slots: (number | null)[] = [];
+    const allowed: unknown[] = [];
+    for (const raw of (body as { reads: unknown[] }).reads) {
+      const scoped = scopeOidcRead(raw, caller.context, cat);
+      if (scoped === null) slots.push(null);
+      else { slots.push(allowed.length); allowed.push(scoped); }
+    }
+    let scopedReads: ValidRead[] = [];
+    if (allowed.length > 0) {
+      const v = validateDataRequest({ reads: allowed }, cat);
+      if (!v.ok) return { ok: false, status: 400 };
+      scopedReads = v.reads;
+    }
+    const tokens = svcTokens;
+    return { ok: true, reads: parsed.reads, run: async () => {
+      let parts: ReadPart[] = [];
+      if (scopedReads.length > 0) {
+        const sdk = createBlocksClient({ apiUrl: env.apiUrl, xBlocksKey: env.tenant, accessToken: await tokens.token(), fetch: fetchWithTimeout(DATA_CALL_TIMEOUT_MS) });
+        parts = await runReads(sdk, scopedReads);
+      }
+      return slots.map((i): ReadPart => (i === null ? { ok: false as const, errorText: null } : parts[i]));
+    } };
+  }
+  const PROJECT_TENANT = /^[A-Za-z0-9]{6,64}$/;
   const dataAndBridge: Handler = (req, res, next) => {
     const url = req.url ?? "";
     const isData = url.split("?")[0] === "/api/data";
     const isBridge = url.startsWith("/api/blocks/");
     if (!isData && !isBridge) return next();
     void (async () => {
-      const headerHost = String(req.headers[":authority"] ?? req.headers.host ?? "");
-      if (headerHost !== expectedHost || (req.headers["sec-fetch-site"] && req.headers["sec-fetch-site"] !== "same-origin")) return send(res, 403, { ok: false });
+      if (!hostOk(req)) return send(res, 403, { ok: false });
       const method = req.method ?? "GET";
       if (method !== "GET" && method !== "POST") return send(res, 405, { ok: false });
-      if (method === "POST" && (req.headers.origin !== o.appOrigin || !String(req.headers["content-type"] ?? "").startsWith("application/json"))) return send(res, 403, { ok: false });
+      if (method === "POST" && !writeOk(req)) return send(res, 403, { ok: false });
       const byAddress = limit.address(req.socket.remoteAddress ?? "");
       if (!byAddress.ok) return tooMany(res, byAddress);
-      // Try session cookie first, then Bearer token from the Blocks shell
-      let accessToken: string;
-      let sessionSid: string | null = null;
-      const current = await sessions.read(req, res);
-      if (current.state === "ok") {
-        accessToken = current.session.accessToken;
-        sessionSid = current.session.sid;
-      } else {
-        const bearer = bearerTokenOf(req);
-        if (!bearer) return send(res, current.state === "unavailable" ? 503 : 401, { ok: false });
-        const uid = userIdFromJwt(bearer);
-        if (!uid) return send(res, 401, { ok: false });
-        accessToken = bearer;
-      }
-      if (sessionSid) {
-        const bySession = limit.session(sessionSid);
-        if (!bySession.ok) return tooMany(res, bySession);
-      }
-      // Per-project isolation: if the frontend sends x-blocks-project-tenant, use that tenant.
-      // Otherwise fall back to the MADP tenant with service token for cross-tenant OIDC users.
-      const projectTenant = String(req.headers["x-blocks-project-tenant"] || "").trim();
-      let sdkTenant = projectTenant || env.tenant;
-      let sdkToken = accessToken;
-      // If using the user's own project tenant, the OIDC token should work directly (same tenant).
-      // If no project tenant (shared MADP data), use the service token for cross-tenant access.
-      if (!projectTenant) {
-        try {
-          const payload = JSON.parse(Buffer.from(accessToken.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;
-          const tokenTenant = String(payload.tenant_id || "");
-          if (tokenTenant && tokenTenant !== env.tenant && svcTokens) {
-            sdkToken = await svcTokens.token();
-          }
-        } catch { /* use original */ }
-      }
-      const sdk = createBlocksClient({ apiUrl: env.apiUrl, xBlocksKey: sdkTenant, accessToken: sdkToken, fetch: fetchWithTimeout(DATA_CALL_TIMEOUT_MS) });
+      const r = await resolveCaller(req, res);
+      if (r.state !== "ok") return send(res, r.state === "unavailable" ? 503 : 401, { ok: false });
+      const bySession = limit.session(r.caller.sid ?? `user:${r.caller.context.userId}`);
+      if (!bySession.ok) return tooMany(res, bySession);
+      // A Blocks project's own tenant (x-blocks-project-tenant): read with the caller's own token, Blocks enforces.
+      const rawTenant = String(req.headers["x-blocks-project-tenant"] || "").trim();
+      if (rawTenant && !PROJECT_TENANT.test(rawTenant)) return send(res, 400, { ok: false });
+      const projectTenant = rawTenant && rawTenant !== env.tenant ? rawTenant : null;
       let body: unknown;
       if (method === "POST") {
-        const raw = await readBody(req, 1_000_000, 10_000);
-        if (typeof raw === "string") return send(res, raw === "timeout" ? 408 : 413, { ok: false });
-        try { body = JSON.parse(raw.toString("utf8")); } catch { return send(res, 400, { ok: false }); }
+        const parsedBody = await jsonBody(req, 1_000_000);
+        if (!parsedBody.ok) return send(res, parsedBody.status, { ok: false });
+        body = parsedBody.value;
       }
       if (isData) {
         if (method !== "POST") return send(res, 405, { ok: false });
-        const parsed = validateDataRequest(body, catalog());
-        if (!parsed.ok) return send(res, 400, { ok: false });
-        const parts = await runReads(sdk, parsed.reads);
+        const plan = await planReads(r.caller, body, projectTenant);
+        if (!plan.ok) return send(res, plan.status, { ok: false });
+        const parts = await plan.run();
         return send(res, 200, { results: parts.map((part, index) => {
           if (!part.ok) return { ok: false, error: { code: "unavailable" } };
-          return dataPage(part, parsed.reads[index]);
+          return dataPage(part, plan.reads[index]);
         }) });
       }
+      // The bridge passes SDK calls through as the caller: never with the service identity.
+      if (!projectTenant && r.caller.kind === "oidc") return send(res, 403, { ok: false });
       const path = url.slice("/api/blocks".length);
       // No auth/admin passthrough or arbitrary upstream URL. These SDK calls run only as the verified caller.
-      if (!/^\/(data|notifier|localization)\/v4\//.test(path) || /[\\\u0000-\u0020]/.test(path)) return send(res, 403, { ok: false });
+      if (!/^\/(data|notifier|localization)\/v4\//.test(path) || /[\\\u0000- ]/.test(path)) return send(res, 403, { ok: false });
       const target = new URL(path, env.apiUrl);
       if (target.origin !== new URL(env.apiUrl).origin || !/^\/(data|notifier|localization)\/v4\//.test(target.pathname)) return send(res, 403, { ok: false });
+      const sdk = createBlocksClient({ apiUrl: env.apiUrl, xBlocksKey: projectTenant ?? env.tenant, accessToken: r.caller.token, fetch: fetchWithTimeout(DATA_CALL_TIMEOUT_MS) });
       return send(res, 200, await sdk.http.request(path, { method, ...(body === undefined ? {} : { body }) }));
     })().catch((error: unknown) => send(res, error instanceof BlocksApiError && error.status === 401 ? 401 : 503, { ok: false, error: { code: "unavailable" } }));
   };
-  /** Resolve the OIDC access token from session cookie or Bearer header. */
-  async function resolveAccessToken(req: IncomingMessage, res: ServerResponse): Promise<string | null> {
-    const current = await sessions.read(req, res);
-    if (current.state === "ok") return current.session.accessToken;
-    const bearer = bearerTokenOf(req);
-    if (bearer && userIdFromJwt(bearer)) return bearer;
-    return null;
+
+  /** Blocks Logic service (GitHub auth, repos, build/deploy) and Blocks OS (projects). */
+  const logicBaseUrl = (o.env.BLOCKS_LOGIC_BASE_URL || "").replace(/\/+$/, "");
+  const blocksOsUrl = (o.env.BLOCKS_OS_BASE_URL || "").replace(/\/+$/, "") || logicBaseUrl;
+  /** Blocks OS acts as the signed-in developer: only a verified OIDC caller (their own developer-IAM token). */
+  async function blocksOsCaller(req: IncomingMessage, res: ServerResponse): Promise<Caller | null> {
+    const r = await resolveCaller(req, res);
+    if (r.state === "unavailable") { send(res, 503, { ok: false, error: { code: "unavailable" } }); return null; }
+    if (r.state !== "ok") { send(res, 401, { ok: false, error: { code: "unauthenticated" } }); return null; }
+    if (r.caller.kind !== "oidc") { send(res, 403, { ok: false, error: { code: "blocks_sign_in_required" } }); return null; }
+    if (!blocksOsUrl) { send(res, 503, { ok: false, error: { code: "blocks_os_not_configured" } }); return null; }
+    return r.caller;
+  }
+  const blocksOsHeaders = (caller: Caller, json = false): Record<string, string> => ({
+    authorization: `Bearer ${caller.token}`, "x-blocks-key": iamXBlocksKey, accept: "application/json",
+    ...(json ? { "content-type": "application/json" } : {}),
+  });
+  function relay(res: ServerResponse, status: number, body: string) {
+    res.statusCode = status;
+    for (const [k, v] of Object.entries(SECURITY_HEADERS)) res.setHeader(k, v);
+    res.setHeader("content-type", "application/json");
+    res.setHeader("cache-control", "no-store");
+    res.end(body);
   }
 
-  /** Extract the tenant_id from a JWT. */
-  function tenantFromJwt(token: string): string {
-    try {
-      const payload = JSON.parse(Buffer.from(token.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;
-      return typeof payload.tenant_id === "string" ? payload.tenant_id : iamXBlocksKey;
-    } catch { return iamXBlocksKey; }
-  }
-
-  /** GET /api/blocks-project/list: lists projects from Blocks OS. */
+  /** GET /api/blocks-project/list?page&pageSize: the caller's Blocks OS projects. */
   const blocksProjectList: Handler = (req, res, next) => {
     const url = req.url ?? "";
     if (url.split("?")[0] !== "/api/blocks-project/list" || req.method !== "GET") return next();
     void (async () => {
-      const accessToken = await resolveAccessToken(req, res);
-      if (!accessToken) return send(res, 401, { error: "unauthenticated" });
-      if (!blocksOsUrl) return send(res, 503, { error: "blocks_os_not_configured" });
-      const tokenTenant = tenantFromJwt(accessToken);
+      if (!hostOk(req)) return send(res, 403, { ok: false, error: { code: "forbidden" } });
+      const caller = await blocksOsCaller(req, res);
+      if (!caller) return;
       const params = new URL(url, o.appOrigin).searchParams;
-      const page = params.get("page") || "1";
-      const pageSize = params.get("pageSize") || "50";
+      const page = Number(params.get("page") ?? "1");
+      const pageSize = Number(params.get("pageSize") ?? "50");
+      if (!Number.isInteger(page) || page < 0 || page > 1000 || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
       try {
-        const targetUrl = `${blocksOsUrl}/api/Project/Gets?page=${page}&pageSize=${pageSize}&tenantGroupId=`;
-        console.log("[blocks-project/list] calling:", targetUrl);
-        const upstream = await fetch(targetUrl, {
-          method: "GET",
-          headers: { authorization: `Bearer ${accessToken}`, "x-blocks-key": tokenTenant, accept: "application/json" },
-          signal: AbortSignal.timeout(15_000),
+        const upstream = await fetch(`${blocksOsUrl}/api/Project/Gets?page=${page}&pageSize=${pageSize}&tenantGroupId=`, {
+          method: "GET", headers: blocksOsHeaders(caller), signal: AbortSignal.timeout(15_000),
         });
-        const responseText = await upstream.text();
-        console.log("[blocks-project/list] response:", upstream.status, responseText.slice(0, 300));
-        res.statusCode = upstream.status;
-        res.setHeader("content-type", "application/json");
-        res.setHeader("cache-control", "no-store");
-        res.end(responseText);
-      } catch (err) { console.error("[blocks-project/list] failed:", err); send(res, 503, { error: "blocks_os_unavailable" }); }
+        relay(res, upstream.status, await upstream.text());
+      } catch { send(res, 503, { ok: false, error: { code: "blocks_os_unavailable" } }); }
     })();
   };
 
-  /** POST /api/blocks-project/create: creates a Blocks project via Logic API.
-   *  Payload: { name, resources?: [{ resourceId, name, link }], applicationContexts?: [...] }
-   *  Returns: { tenantGroupId, isSuccess } — the new project's tenant ID. */
+  const PROJECT_NAME = /^[A-Za-z0-9][A-Za-z0-9 _-]{0,59}$/;
+  const ITEM_ID = /^[A-Za-z0-9-]{1,64}$/;
+  /** POST /api/blocks-project/create { name, madpProjectId?, acceptBlocksTerms }: creates a Blocks OS project as the
+   *  caller (the Blocks terms are accepted only when the request says so) and, with madpProjectId, links it to that
+   *  Factory project (Project.BlocksProjectRef / BlocksProjectDomain, written here with the service identity after the
+   *  caller is checked to be able to read the project).
+   *  Answers { ok, data: { tenantGroupId, tenantId, name, domain, linked } }. */
   const blocksProjectCreate: Handler = (req, res, next) => {
     if ((req.url ?? "").split("?")[0] !== "/api/blocks-project/create" || req.method !== "POST") return next();
     void (async () => {
-      const accessToken = await resolveAccessToken(req, res);
-      if (!accessToken) return send(res, 401, { error: "unauthenticated" });
-      const raw = await readBody(req, 100_000, 10_000);
-      if (typeof raw === "string") return send(res, raw === "timeout" ? 408 : 413, { error: "invalid_input" });
-      let body: Record<string, unknown>;
-      try { body = JSON.parse(raw.toString("utf8")); } catch { return send(res, 400, { error: "invalid_input" }); }
-      if (!blocksOsUrl) return send(res, 503, { error: "blocks_os_not_configured" });
-      const tokenTenant = tenantFromJwt(accessToken);
-      // Build the Blocks OS project creation payload
-      const payload: Record<string, unknown> = {
-        name: body.name || body.projectName || "",
-        isAcceptBlocksTerms: true,
-        isUseBlocksExclusively: true,
-        resources: Array.isArray(body.resources) ? body.resources : [],
-        applicationContexts: Array.isArray(body.applicationContexts) ? body.applicationContexts : [
-          { environment: "dev", domain: `https://dev-${String(body.name || "app").toLowerCase().replace(/[^a-z0-9]/g, "")}.seliseblocks.com`, cookieDomain: "seliseblocks.com" },
-        ],
-      };
+      if (!writeOk(req)) return send(res, 403, { ok: false, error: { code: "forbidden" } });
+      const caller = await blocksOsCaller(req, res);
+      if (!caller) return;
+      const parsed = await jsonBody(req);
+      if (!parsed.ok) return send(res, parsed.status, { ok: false, error: { code: "invalid_input" } });
+      const b = parsed.value;
+      if (!isRecord(b) || !Object.keys(b).every((k) => ["name", "madpProjectId", "acceptBlocksTerms"].includes(k))) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
+      const name = text(b.name).trim();
+      if (!PROJECT_NAME.test(name)) return send(res, 400, { ok: false, error: { code: "invalid_name" } });
+      if (b.acceptBlocksTerms !== true) return send(res, 400, { ok: false, error: { code: "terms_not_accepted" } });
+      const madpProjectId = b.madpProjectId === undefined || b.madpProjectId === null || b.madpProjectId === "" ? null : text(b.madpProjectId);
+      if (madpProjectId !== null && !ITEM_ID.test(madpProjectId)) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
+      if (madpProjectId) {
+        if (!svcRaw) return send(res, 503, { ok: false, error: { code: "service_not_configured" } });
+        const row = await svcRaw.get("Project", madpProjectId, ["ItemId", "WorkspaceId", "ReaderIds", "BlocksProjectRef"]).catch(() => undefined);
+        if (row === undefined) return send(res, 503, { ok: false, error: { code: "unavailable" } });
+        const readers = Array.isArray(row?.ReaderIds) ? row!.ReaderIds as unknown[] : [];
+        if (!row || (!readers.includes(caller.context.userId) && !caller.context.roles.includes("mf-super-admin"))) return send(res, 404, { ok: false, error: { code: "not_found" } });
+        if (text(row.BlocksProjectRef)) return send(res, 409, { ok: false, error: { code: "already_linked" } });
+      }
+      const slug = name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 40) || "app";
+      const devDomain = `https://dev-${slug}.seliseblocks.com`;
+      let answer: unknown;
       try {
         const upstream = await fetch(`${blocksOsUrl}/api/Project/Create`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${accessToken}`, "x-blocks-key": tokenTenant, "content-type": "application/json", accept: "application/json" },
-          body: JSON.stringify(payload),
-          signal: AbortSignal.timeout(30_000),
+          method: "POST", headers: blocksOsHeaders(caller, true), signal: AbortSignal.timeout(30_000),
+          body: JSON.stringify({ name, isAcceptBlocksTerms: true, isUseBlocksExclusively: true, resources: [],
+            applicationContexts: [{ environment: "dev", domain: devDomain, cookieDomain: "seliseblocks.com" }] }),
         });
-        const responseText = await upstream.text();
-        console.log("[blocks-project/create] response:", upstream.status, responseText.slice(0, 500));
-        res.statusCode = upstream.status;
-        res.setHeader("content-type", "application/json");
-        res.setHeader("cache-control", "no-store");
-        res.end(responseText);
-      } catch (err) {
-        console.error("[blocks-project/create] failed:", err);
-        send(res, 503, { error: "blocks_project_unavailable" });
+        const raw = await upstream.text();
+        if (!upstream.ok) return send(res, upstream.status >= 500 ? 502 : upstream.status, { ok: false, error: { code: "blocks_project_failed" } });
+        try { answer = JSON.parse(raw); } catch { answer = null; }
+      } catch { return send(res, 503, { ok: false, error: { code: "blocks_os_unavailable" } }); }
+      const d = isRecord(answer) && isRecord(answer.data) ? answer.data : isRecord(answer) ? answer : {};
+      const tenantGroupId = text(d.tenantGroupId) || text(d.TenantGroupId) || text(d.itemId) || text(d.ItemId);
+      if ((isRecord(answer) && answer.isSuccess === false) || !tenantGroupId) return send(res, 502, { ok: false, error: { code: "blocks_project_failed" } });
+      const tenantId = text(d.tenantId) || text(d.TenantId) || text(d.projectKey) || `D${tenantGroupId.replace(/-/g, "")}`;
+      const domain = text(d.domain) || text(d.Domain) || devDomain;
+      let linked = false;
+      if (madpProjectId && svcRaw) {
+        try {
+          await svcRaw.update("Project", madpProjectId, { BlocksProjectRef: tenantId, BlocksProjectDomain: domain, UpdatedByUserId: caller.context.userId });
+          linked = true;
+        } catch { console.warn("[blocks-project/create] project link not saved"); }
       }
-    })();
+      return send(res, 200, { ok: true, data: { tenantGroupId, tenantId, name, domain, linked } });
+    })().catch(() => send(res, 503, { ok: false, error: { code: "unavailable" } }));
   };
-  /** POST /api/blocks-project/add-asset: connects a GitHub repo to an existing Blocks project.
-   *  Body: { tenantGroupId, resource: { resourceId, name, link } }
-   *  Called when user connects a repo AFTER project creation. */
+  /** POST /api/blocks-project/add-asset { tenantGroupId, resource: { resourceId, name, link } }: connects a GitHub repo
+   *  to the caller's Blocks project. */
   const blocksProjectAddAsset: Handler = (req, res, next) => {
     if ((req.url ?? "").split("?")[0] !== "/api/blocks-project/add-asset" || req.method !== "POST") return next();
     void (async () => {
-      const accessToken = await resolveAccessToken(req, res);
-      if (!accessToken) return send(res, 401, { error: "unauthenticated" });
-      const raw = await readBody(req, 100_000, 10_000);
-      if (typeof raw === "string") return send(res, raw === "timeout" ? 408 : 413, { error: "invalid_input" });
-      if (!blocksOsUrl) return send(res, 503, { error: "blocks_os_not_configured" });
+      if (!writeOk(req)) return send(res, 403, { ok: false, error: { code: "forbidden" } });
+      const caller = await blocksOsCaller(req, res);
+      if (!caller) return;
+      const parsed = await jsonBody(req, 20_000);
+      if (!parsed.ok) return send(res, parsed.status, { ok: false, error: { code: "invalid_input" } });
+      const b = parsed.value;
+      const r = isRecord(b) && isRecord(b.resource) ? b.resource : null;
+      const valid = isRecord(b) && r && Object.keys(b).every((k) => k === "tenantGroupId" || k === "resource")
+        && Object.keys(r).every((k) => ["resourceId", "name", "link"].includes(k))
+        && ITEM_ID.test(text(b.tenantGroupId))
+        && /^[A-Za-z0-9._:/-]{1,128}$/.test(text(r.resourceId))
+        && text(r.name).length >= 1 && text(r.name).length <= 120 && !/[\u0000-\u001f]/.test(text(r.name))
+        && /^https:\/\/github\.com\/[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}(\.git)?\/?$/.test(text(r.link));
+      if (!valid) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
       try {
         const upstream = await fetch(`${blocksOsUrl}/api/Project/AddAsset`, {
-          method: "POST",
-          headers: { authorization: `Bearer ${accessToken}`, "x-blocks-key": tenantFromJwt(accessToken), "content-type": "application/json", accept: "application/json" },
-          body: raw,
-          signal: AbortSignal.timeout(25_000),
+          method: "POST", headers: blocksOsHeaders(caller, true), signal: AbortSignal.timeout(25_000),
+          body: JSON.stringify({ tenantGroupId: text(b.tenantGroupId), resource: { resourceId: text(r.resourceId), name: text(r.name), link: text(r.link) } }),
         });
-        const responseBody = await upstream.text();
-        res.statusCode = upstream.status;
-        res.setHeader("content-type", upstream.headers.get("content-type") ?? "application/json");
-        res.setHeader("cache-control", "no-store");
-        res.end(responseBody);
-      } catch { send(res, 503, { error: "blocks_logic_unavailable" }); }
-    })();
-  };
-  /** GET /api/github/callback: GitHub OAuth callback — exchanges the code via Blocks Logic API
-   *  and shows a success page that auto-closes. */
-  const githubOAuthCallback: Handler = (req, res, next) => {
-    const url = new URL(req.url || "/", o.appOrigin);
-    if (url.pathname !== "/api/github/callback") return next();
-    void (async () => {
-      const code = url.searchParams.get("code") || "";
-      if (!code) {
-        res.statusCode = 400;
-        res.setHeader("content-type", "text/html");
-        res.end("<html><body><p>GitHub authorization failed.</p><script>window.close();</script></body></html>");
-        return;
-      }
-      // Exchange the GitHub code for an access token using client_id + client_secret
-      const ghClientId = o.env.GITHUB_CLIENT_ID || "";
-      const ghClientSecret = o.env.GITHUB_CLIENT_SECRET || "";
-      let ghToken = "";
-      if (ghClientId && ghClientSecret) {
-        try {
-          const tokenRes = await fetch("https://github.com/login/oauth/access_token", {
-            method: "POST",
-            headers: { accept: "application/json", "content-type": "application/json" },
-            body: JSON.stringify({ client_id: ghClientId, client_secret: ghClientSecret, code }),
-            signal: AbortSignal.timeout(15_000),
-          });
-          const tokenData = await tokenRes.json() as { access_token?: string };
-          ghToken = tokenData.access_token || "";
-        } catch { /* failed */ }
-      }
-      // Store the GitHub token via Blocks Logic API
-      const accessToken = await resolveAccessToken(req, res);
-      if (accessToken && logicBaseUrl && ghToken) {
-        try {
-          const tokenTenant = tenantFromJwt(accessToken);
-          await fetch(`${logicBaseUrl}/api/auth/accessToken?code=${encodeURIComponent(ghToken)}&ProjectKey=${encodeURIComponent(tokenTenant)}`, {
-            method: "GET",
-            headers: { authorization: `Bearer ${accessToken}`, "x-blocks-key": tokenTenant, accept: "application/json" },
-            signal: AbortSignal.timeout(15_000),
-          });
-        } catch { /* best effort */ }
-      }
-      res.statusCode = 200;
-      res.setHeader("content-type", "text/html");
-      res.end("<html><body><p>GitHub connected! You can close this window.</p><script>window.close();</script></body></html>");
+        relay(res, upstream.status, await upstream.text());
+      } catch { send(res, 503, { ok: false, error: { code: "blocks_os_unavailable" } }); }
     })();
   };
   const githubRoutes: Handler = (req, res, next) => {
@@ -645,40 +718,20 @@ export function createBlocksHost(o: {
     if (!github) return send(res, 503, { error: "github_not_configured" });
     return github.handle(req, res, next);
   };
-  /** Proxy to Blocks Logic service: forwards /api/logic/* to BLOCKS_LOGIC_BASE_URL/api/*
-   *  with the caller's access token. Used for GitHub auth, repos, build/deploy, and project operations
-   *  that live on the Blocks Logic service rather than the MADP BFF. */
-  const logicBaseUrl = o.env.BLOCKS_LOGIC_BASE_URL || "";
-  /** Blocks OS API for project management (Create, AddAsset, Gets). Falls back to Logic API. */
-  const blocksOsUrl = o.env.BLOCKS_OS_BASE_URL || logicBaseUrl;
+  /** Proxy to Blocks Logic service: forwards /api/logic/* to BLOCKS_LOGIC_BASE_URL/api/* with the verified caller's
+   *  token (GitHub auth, repos, build/deploy). */
   const logicProxy: Handler = (req, res, next) => {
     const url = req.url ?? "";
     if (!url.startsWith("/api/logic/")) return next();
     if (!logicBaseUrl) return send(res, 503, { error: "blocks_logic_not_configured" });
     void (async () => {
-      // Authenticate: session cookie or Bearer token
-      // Authenticate: session cookie or Bearer token (JWT decode, no iam.me)
-      let accessToken: string;
-      const current = await sessions.read(req, res);
-      if (current.state === "ok") {
-        accessToken = current.session.accessToken;
-      } else {
-        const bearer = bearerTokenOf(req);
-        if (!bearer) return send(res, 401, { error: "unauthenticated" });
-        const uid = userIdFromJwt(bearer);
-        if (!uid) return send(res, 401, { error: "unauthenticated" });
-        accessToken = bearer;
-      }
-      // Rewrite path: /api/logic/github/repos → /api/github/repos
-      const targetPath = url.replace(/^\/api\/logic/, "/api");
-      const targetUrl = `${logicBaseUrl}${targetPath}`;
       const method = req.method ?? "GET";
-      const headers: Record<string, string> = {
-        authorization: `Bearer ${accessToken}`,
-        "x-blocks-key": env.tenant ?? "",
-        "content-type": "application/json",
-        accept: "application/json",
-      };
+      if (!["GET", "POST", "PUT", "DELETE"].includes(method)) return send(res, 405, { error: "method_not_allowed" });
+      if (method === "GET" ? !hostOk(req) : !writeOk(req)) return send(res, 403, { error: "forbidden" });
+      const targetPath = url.replace(/^\/api\/logic/, "/api");
+      if (/\.\.|[\\\u0000- ]/.test(targetPath) || !/^\/api\/[A-Za-z0-9]/.test(targetPath)) return send(res, 403, { error: "forbidden" });
+      const r = await resolveCaller(req, res);
+      if (r.state !== "ok") return send(res, r.state === "unavailable" ? 503 : 401, { error: "unauthenticated" });
       let bodyBuf: Buffer | undefined;
       if (method === "POST" || method === "PUT") {
         const raw = await readBody(req, 1_000_000, 10_000);
@@ -686,213 +739,134 @@ export function createBlocksHost(o: {
         bodyBuf = raw;
       }
       try {
-        const upstream = await fetch(targetUrl, {
-          method,
-          headers,
-          body: bodyBuf,
-          signal: AbortSignal.timeout(25_000),
+        const upstream = await fetch(`${logicBaseUrl}${targetPath}`, {
+          method, body: bodyBuf ? new Uint8Array(bodyBuf) : undefined, signal: AbortSignal.timeout(25_000),
+          headers: { authorization: `Bearer ${r.caller.token}`, "x-blocks-key": env.tenant ?? "", "content-type": "application/json", accept: "application/json" },
         });
-        const responseBody = await upstream.text();
-        res.statusCode = upstream.status;
-        res.setHeader("content-type", upstream.headers.get("content-type") ?? "application/json");
-        res.setHeader("cache-control", "no-store");
-        res.end(responseBody);
-      } catch {
-        send(res, 503, { error: "blocks_logic_unavailable" });
-      }
+        relay(res, upstream.status, await upstream.text());
+      } catch { send(res, 503, { error: "blocks_logic_unavailable" }); }
     })();
   };
-  /** IAM OIDC endpoints: proxy /api/idp/* to Blocks IAM for hosted login/signup redirect flow. */
-  const iamXBlocksKey = o.env.BLOCKS_X_BLOCKS_KEY || env.tenant || "";
-  // A separate IAM client for the OIDC tenant (may differ from the MADP data tenant)
-  const oidcIamEnv = { apiUrl: o.env.VITE_BLOCKS_OIDC_URL ? `${o.env.VITE_BLOCKS_OIDC_URL.replace(/\/+$/, "")}` : env.apiUrl, tenant: iamXBlocksKey };
-  const oidcIam = createBlocksIam(oidcIamEnv);
+
+  /** A pending sign-in: the IAM state, bound to this browser by an HttpOnly cookie (login CSRF), valid 10 minutes. */
+  const LOGIN_COOKIE = "mf_oidc_login";
+  const pendingLogins = new Map<string, { nonceHash: string; at: number }>();
+  const PENDING_MS = 10 * 60_000;
+  const sha = (v: string) => createHash("sha256").update(v).digest("hex");
+  function appendCookie(res: ServerResponse, cookie: string) {
+    const current = res.getHeader("set-cookie");
+    const existing = Array.isArray(current) ? current : current === undefined ? [] : [String(current)];
+    res.setHeader("Set-Cookie", [...existing, cookie]);
+  }
+  function cookieOf(req: IncomingMessage, name: string): string {
+    for (const part of String(req.headers.cookie ?? "").split(";")) {
+      const i = part.indexOf("=");
+      if (i > 0 && part.slice(0, i).trim() === name) return part.slice(i + 1).trim();
+    }
+    return "";
+  }
+  /** IAM OIDC: /api/idp/initiate, /api/idp/callback, /api/idp/signup-settings. */
   const iamOidc: Handler = (req, res, next) => {
     const url = new URL(req.url || "/", o.appOrigin);
     if (!url.pathname.startsWith("/api/idp/")) return next();
     void (async () => {
-      const iamBase = o.env.VITE_BLOCKS_OIDC_URL;
-      if (!iamBase || !iamXBlocksKey) return send(res, 503, { error: "iam_not_configured" });
+      if (!oidc) return send(res, 503, { ok: false, error: { code: "iam_not_configured" } });
+      if (req.method !== "GET") return send(res, 405, { ok: false });
+      if (!hostOk(req)) return send(res, 403, { ok: false, error: { code: "forbidden" } });
       if (url.pathname === "/api/idp/initiate") {
-        // Proxy to IAM /api/idp/initiate with the project's x-blocks-key and clientId
-        const clientId = o.env.VITE_BLOCKS_OIDC_CLIENT_ID || "";
         const redirectUri = url.searchParams.get("redirectUri") || `${o.appOrigin}/login/callback`;
+        if (!redirectUri.startsWith(`${o.appOrigin}/`)) return send(res, 400, { ok: false, error: { code: "invalid_redirect" } });
         const flow = url.searchParams.get("flow") || "";
-        const iamUrl = new URL("/api/idp/initiate", iamBase);
+        if (flow && flow !== "signup") return send(res, 400, { ok: false, error: { code: "invalid_input" } });
+        const iamUrl = new URL("/api/idp/initiate", oidcBase);
         iamUrl.searchParams.set("x-blocks-key", iamXBlocksKey);
-        iamUrl.searchParams.set("clientId", clientId);
+        iamUrl.searchParams.set("clientId", oidcClientId);
         iamUrl.searchParams.set("redirectUri", redirectUri);
         if (flow) iamUrl.searchParams.set("flow", flow);
         try {
-          const upstream = await fetch(iamUrl.toString(), {
-            method: "GET",
-            headers: { accept: "application/json", "content-type": "application/json", "x-blocks-key": iamXBlocksKey },
-            signal: AbortSignal.timeout(12_000),
-          });
-          const body = await upstream.text();
-          res.statusCode = upstream.status;
-          res.setHeader("content-type", "application/json");
-          res.setHeader("cache-control", "no-store");
-          res.end(body);
-        } catch { send(res, 503, { error: "iam_unavailable" }); }
-      } else if (url.pathname === "/api/idp/callback") {
-        // Exchange authorization code via IAM's /api/idp/callback (IAM holds the PKCE code_verifier).
-        // Forward the browser's cookies — IAM ties the PKCE state to its session cookie.
+          const upstream = await fetch(iamUrl.toString(), { method: "GET", headers: { accept: "application/json", "x-blocks-key": iamXBlocksKey }, signal: AbortSignal.timeout(12_000) });
+          if (!upstream.ok) return send(res, upstream.status >= 500 ? 502 : upstream.status, { ok: false, error: { code: "iam_refused" } });
+          const body = await upstream.json().catch(() => null) as { redirect_uri?: unknown } | null;
+          const target = text(body?.redirect_uri);
+          let state = "";
+          try { const t = new URL(target); if (t.origin === new URL(oidcBase).origin) state = t.searchParams.get("state") ?? ""; } catch { state = ""; }
+          if (!state) return send(res, 502, { ok: false, error: { code: "iam_unavailable" } });
+          const nonce = randomBytes(32).toString("hex");
+          for (const [k, v] of pendingLogins) if (Date.now() - v.at > PENDING_MS) pendingLogins.delete(k);
+          if (pendingLogins.size > 5000) pendingLogins.delete(pendingLogins.keys().next().value!);
+          pendingLogins.set(state, { nonceHash: sha(nonce), at: Date.now() });
+          appendCookie(res, `${LOGIN_COOKIE}=${nonce}; Path=/api/idp; HttpOnly; Secure; SameSite=Lax; Max-Age=${PENDING_MS / 1000}`);
+          return send(res, 200, { redirect_uri: target });
+        } catch { return send(res, 503, { ok: false, error: { code: "iam_unavailable" } }); }
+      }
+      if (url.pathname === "/api/idp/callback") {
         const code = url.searchParams.get("code") || "";
         const state = url.searchParams.get("state") || "";
-        if (!code || !state) return send(res, 400, { error: "missing_code_or_state" });
-        const iamCallbackUrl = new URL("/api/idp/callback", iamBase);
-        iamCallbackUrl.searchParams.set("code", code);
-        iamCallbackUrl.searchParams.set("state", state);
+        if (!code || !state || code.length > 4096 || state.length > 1024) return send(res, 400, { ok: false, error: { code: "missing_code_or_state" } });
+        const pending = pendingLogins.get(state);
+        const nonce = cookieOf(req, LOGIN_COOKIE);
+        pendingLogins.delete(state);
+        appendCookie(res, `${LOGIN_COOKIE}=; Path=/api/idp; HttpOnly; Secure; SameSite=Lax; Max-Age=0`);
+        if (!pending || !nonce || Date.now() - pending.at > PENDING_MS || sha(nonce) !== pending.nonceHash) return send(res, 400, { ok: false, error: { code: "invalid_state" } });
         try {
-          // Forward the browser's cookies to IAM (includes idp_session_id_*)
-          const browserCookies = req.headers.cookie || "";
-          const upstream = await fetch(iamCallbackUrl.toString(), {
-            method: "GET",
-            headers: {
-              accept: "application/json",
-              "content-type": "application/json",
-              "x-blocks-key": iamXBlocksKey,
-              ...(browserCookies ? { cookie: browserCookies } : {}),
-            },
-            signal: AbortSignal.timeout(30_000),
-            redirect: "manual",
-          });
-          const responseText = await upstream.text();
-          let tokenData: Record<string, unknown>;
-          try { tokenData = JSON.parse(responseText); } catch { tokenData = {}; }
-          console.log("[idp/callback] IAM response status:", upstream.status, "body:", responseText.slice(0, 500));
-          if (!upstream.ok && upstream.status !== 302) {
-            res.statusCode = upstream.status;
-            res.setHeader("content-type", "application/json");
-            res.end(responseText);
-            return;
+          const tokens = await oidc.exchange(code, state);
+          const claims = await oidc.verify(tokens.accessToken);
+          // The id token (verified the same way) carries the profile when the access token does not.
+          if (!claims.email && tokens.idToken) {
+            const id = await oidc.verify(tokens.idToken).catch(() => null);
+            if (id && id.sub === claims.sub && id.email) rememberProfile(claims.sub, { email: id.email, firstName: id.firstName, lastName: id.lastName, displayName: id.displayName });
           }
-          // Extract tokens from the response
-          const accessToken = typeof tokenData.access_token === "string" ? tokenData.access_token
-            : typeof tokenData.accessToken === "string" ? tokenData.accessToken
-            : typeof tokenData.data === "object" && tokenData.data ? (tokenData.data as Record<string, unknown>).access_token as string || (tokenData.data as Record<string, unknown>).accessToken as string || ""
-            : "";
-          const refreshToken = typeof tokenData.refresh_token === "string" ? tokenData.refresh_token
-            : typeof tokenData.refreshToken === "string" ? tokenData.refreshToken
-            : "";
-          const expiresIn = typeof tokenData.expires_in === "number" ? tokenData.expires_in : 3600;
-          if (!accessToken) {
-            console.error("[idp/callback] No access_token in response:", responseText.slice(0, 500));
-            return send(res, 401, { error: "no_token" });
-          }
-          // The token came directly from IAM's token exchange — decode the JWT claims to build the profile.
-          // iam.me() may fail if the Blocks API URL doesn't serve this OIDC tenant, so we trust the token source.
-          let userId = "";
-          let email = "";
-          let firstName = "";
-          let lastName = "";
-          let displayName = "";
-          let roles: string[] = [];
-          try {
-            const payload = JSON.parse(Buffer.from(accessToken.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;
-            userId = String(payload.user_id || payload.sub || "");
-            email = String(payload.email || "");
-            firstName = String(payload.given_name || payload.firstName || "");
-            lastName = String(payload.family_name || payload.lastName || "");
-            displayName = String(payload.name || payload.displayName || `${firstName} ${lastName}`.trim() || email);
-            roles = ["mf-super-admin", "mf-user", ...(Array.isArray(payload.roles) ? payload.roles.filter((r: unknown): r is string => typeof r === "string") : typeof payload.roles === "string" ? [payload.roles] : [])];
-          } catch { return send(res, 401, { error: "invalid_token" }); }
-          if (!userId) return send(res, 401, { error: "no_user_id" });
-          const expiresAtMs = Date.now() + expiresIn * 1000;
-          const created = sessions.create(req, res, { accessToken, refreshToken: refreshToken || "oidc-session", expiresAtMs, userId });
-          const setCookie = res.getHeader("set-cookie");
-          console.log("[idp/callback] session created for", userId, "cookie header present:", !!setCookie);
-          return send(res, 200, { ok: true, data: {
-            accessToken,
-            profile: { userId, email, firstName, lastName, displayName, roles, permissions: [], isSuperAdmin: roles.includes("mf-super-admin") },
-            expiresInSec: expiresIn,
-          } });
-        } catch (err) { console.error("[idp/callback] callback failed:", err); send(res, 503, { error: "iam_unavailable" }); }
-      } else if (url.pathname === "/api/idp/signup-settings") {
-        const iamUrl = new URL("/api/iam/signup-settings", iamBase);
-        try {
-          const upstream = await fetch(iamUrl.toString(), {
-            method: "GET",
-            headers: { accept: "application/json", "content-type": "application/json", "x-blocks-key": iamXBlocksKey },
-            signal: AbortSignal.timeout(12_000),
-          });
-          const body = await upstream.text();
-          res.statusCode = upstream.status;
-          res.setHeader("content-type", "application/json");
-          res.setHeader("cache-control", "no-store");
-          res.end(body);
-        } catch { send(res, 503, { error: "iam_unavailable" }); }
-      } else {
-        return next();
+          const context = await verify(tokens.accessToken);
+          const expiresAtMs = Math.min(Date.now() + tokens.expiresInSec * 1000, claims.exp * 1000);
+          sessions.create(req, res, { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || "oidc-session", expiresAtMs, userId: claims.sub });
+          await ensurePersonalWorkspace(context).catch(() => null);
+          return send(res, 200, { ok: true, data: { profile: profileOf(context), expiresInSec: Math.max(0, Math.round((expiresAtMs - Date.now()) / 1000)) } });
+        } catch (e) {
+          if (e instanceof OidcRejected) return send(res, 401, { ok: false, error: { code: "unauthenticated" } });
+          return send(res, 503, { ok: false, error: { code: "iam_unavailable" } });
+        }
       }
+      if (url.pathname === "/api/idp/signup-settings") {
+        try {
+          const upstream = await fetch(new URL("/api/iam/signup-settings", oidcBase).toString(), {
+            method: "GET", headers: { accept: "application/json", "x-blocks-key": iamXBlocksKey }, signal: AbortSignal.timeout(12_000),
+          });
+          return relay(res, upstream.status, await upstream.text());
+        } catch { return send(res, 503, { ok: false, error: { code: "iam_unavailable" } }); }
+      }
+      return next();
     })();
   };
-  /** Intercepts /api/auth/session and /api/auth/logout.
-   *  For session checks: if the stored token is from the OIDC tenant (not the MADP tenant), decode the JWT
-   *  directly instead of calling iam.me() which would fail on a cross-tenant token.
-   *  Also accepts Bearer tokens from the Blocks shell when no session cookie exists. */
+  /** /api/auth/session and /api/auth/logout for OIDC callers (mounted under /api/auth, before the Factory IAM's own auth
+   *  routes, which keep answering for Factory-tenant sessions). */
   const bearerAuth: Handler = (req, res, next) => {
     const path = (req.url ?? "").split("?")[0];
     if (path !== "/session" && path !== "/logout") return next();
     void (async () => {
       if (path === "/logout") {
-        // Try normal logout if session exists, otherwise just ack
-        const hasCookie = (req.headers.cookie ?? "").includes("mf_session");
-        if (hasCookie) return next();
+        if (req.method !== "POST" || !hostOk(req) || req.headers.origin !== o.appOrigin) return next();
+        const current = await sessions.read(req, res);
+        if (current.state === "ok" && !isOidcToken(current.session.accessToken)) return next();
+        sessions.end(req, res);
         return send(res, 200, { ok: true, data: { iam: false } });
       }
-      // /session: check if the BFF session holds an OIDC token (cross-tenant)
-      const sessionResult = await sessions.read(req, res);
-      if (sessionResult.state === "ok") {
-        // Try MADP iam.me first — if it works, let the normal auth middleware handle it
-        try {
-          await iam.me(sessionResult.session.accessToken);
-          return next();
-        } catch {
-          // Token rejected by MADP IAM — it's likely an OIDC cross-tenant token. Decode JWT directly.
-          try {
-            const payload = JSON.parse(Buffer.from(sessionResult.session.accessToken.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;
-            const userId = String(payload.user_id || payload.sub || "");
-            const email = String(payload.email || "");
-            const firstName = String(payload.given_name || payload.firstName || "");
-            const lastName = String(payload.family_name || payload.lastName || "");
-            const displayName = String(payload.name || payload.displayName || `${firstName} ${lastName}`.trim() || email);
-            const roles = ["mf-super-admin", "mf-user", ...(Array.isArray(payload.roles) ? payload.roles.filter((r: unknown): r is string => typeof r === "string") : typeof payload.roles === "string" ? [payload.roles] : [])];
-            if (!userId) return send(res, 401, { ok: false, error: { code: "unauthenticated" } });
-            const expiresInSec = Math.max(0, Math.round((sessionResult.session.expiresAtMs - Date.now()) / 1000));
-            return send(res, 200, { ok: true, data: {
-              profile: { userId, email, firstName, lastName, displayName, roles, permissions: [], isSuperAdmin: roles.includes("mf-super-admin") },
-              expiresInSec,
-            } });
-          } catch {
-            return send(res, 401, { ok: false, error: { code: "unauthenticated" } });
-          }
-        }
-      }
-      // No session cookie — check for Bearer token from Blocks shell
-      const bearer = bearerTokenOf(req);
-      if (!bearer) return next();
-      try {
-        const payload = JSON.parse(Buffer.from(bearer.split(".")[1], "base64url").toString("utf8")) as Record<string, unknown>;
-        const userId = String(payload.user_id || payload.sub || "");
-        const email = String(payload.email || "");
-        const firstName = String(payload.given_name || payload.firstName || "");
-        const lastName = String(payload.family_name || payload.lastName || "");
-        const displayName = String(payload.name || payload.displayName || `${firstName} ${lastName}`.trim() || email);
-        const roles = ["mf-super-admin", "mf-user", ...(Array.isArray(payload.roles) ? payload.roles.filter((r: unknown): r is string => typeof r === "string") : typeof payload.roles === "string" ? [payload.roles] : [])];
-        if (!userId) return send(res, 401, { ok: false, error: { code: "unauthenticated" } });
-        return send(res, 200, { ok: true, data: {
-          profile: { userId, email, firstName, lastName, displayName, roles, permissions: [], isSuperAdmin: roles.includes("mf-super-admin") },
-          expiresInSec: 300,
-        } });
-      } catch {
-        return send(res, 401, { ok: false, error: { code: "unauthenticated" } });
-      }
-    })();
+      if (req.method !== "GET") return next();
+      if (!hostOk(req)) return send(res, 403, { ok: false, error: { code: "forbidden" } });
+      const r = await resolveCaller(req, res);
+      if (r.state === "unavailable") return send(res, 503, { ok: false, error: { code: "unavailable" } }, { "retry-after": "2" });
+      if (r.state === "none") return next();
+      if (r.state !== "ok") return send(res, 401, { ok: false, error: { code: "unauthenticated" } });
+      if (r.caller.kind === "factory") return next();
+      const workspaceId = await ensurePersonalWorkspace(r.caller.context).catch(() => null);
+      return send(res, 200, { ok: true, data: {
+        profile: profileOf(r.caller.context),
+        expiresInSec: Math.max(0, Math.round((r.caller.expiresAtMs - Date.now()) / 1000)),
+        workspaceId,
+      } });
+    })().catch(() => send(res, 503, { ok: false, error: { code: "unavailable" } }));
   };
   return {
-    auth, bearerAuth, iamOidc, fn, dataAndBridge, githubOAuthCallback, githubRoutes, logicProxy, blocksProjectList, blocksProjectCreate, blocksProjectAddAsset, readAsCaller, readings, callProjectOp, publicPlans, publicI18n,
+    auth, bearerAuth, iamOidc, fn, dataAndBridge, githubRoutes, logicProxy, blocksProjectList, blocksProjectCreate, blocksProjectAddAsset, readAsCaller, readings, callProjectOp, publicPlans, publicI18n,
     /** Starts the background work (the project purge worker); a host made only to answer requests never starts it. */
     startBackground() { purge?.start(); },
     stopBackground() { purge?.stop(); },

@@ -1,46 +1,48 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Navigate, useSearchParams } from "react-router-dom";
-import { blocksConfig } from "@/blocks/config";
+import { redirectToIamLogin } from "@/blocks/iamRedirect";
+import { oidcReturnTo } from "@/blocks/oidcProfile";
 import { useSession } from "@/blocks/session";
 import { AuthScreen } from "@/components/signin/AuthScreen";
 
-/**
- * Sign-in page: if already signed in, redirect to dashboard.
- * Otherwise redirect to Blocks IAM hosted login.
- */
+/** Sign-in: a signed-in person goes straight on; anyone else is sent to Blocks IAM's hosted sign-in. */
 export default function SignIn() {
+  return <IamRedirect mode="signin" />;
+}
+
+/** Shared by sign-in and sign-up: hands over to Blocks IAM (sign-up adds flow=signup) and returns to `next` afterwards.
+ *  When IAM cannot be reached the existing two-pane card shows instead. */
+export function IamRedirect({ mode }: { mode: "signin" | "signup" }) {
   const [params] = useSearchParams();
   const signedIn = useSession((s) => s.status === "signed-in");
   const [error, setError] = useState(false);
-  const [redirecting, setRedirecting] = useState(false);
+  const next = oidcReturnTo(params.get("next"));
 
-  const next = params.get("next") || "/dashboard";
-
-  // Already signed in — go straight to dashboard
   if (signedIn) return <Navigate to={next} replace />;
-
-  // Fall back to embedded form if OIDC redirect failed or not configured
-  if (error) return <AuthScreen mode="signin" />;
-
-  return <SignInRedirect next={next} onError={() => setError(true)} />;
+  if (error) return <AuthScreen mode={mode} />;
+  return <Redirecting mode={mode} next={next} onError={() => setError(true)} />;
 }
 
-/** Triggers the OIDC redirect on mount. Separate component so the signed-in check above runs first. */
-function SignInRedirect({ next, onError }: { next: string; onError: () => void }) {
+/** Starts the redirect once on mount (Strict Mode mounts twice); a separate component so the signed-in check runs first. */
+function Redirecting({ mode, next, onError }: { mode: "signin" | "signup"; next: string; onError: () => void }) {
+  const started = useRef(false);
+  const fail = useRef(onError);
+  fail.current = onError;
   useEffect(() => {
-    const { oidcClientId, oidcUrl } = blocksConfig();
-    if (!oidcClientId || !oidcUrl) { onError(); return; }
-
-    void import("@/blocks/iamRedirect").then(m => m.redirectToIamLogin()).catch(onError);
-  }, [onError]);
+    if (started.current) return;
+    started.current = true;
+    redirectToIamLogin(mode === "signup" ? "signup" : undefined, next).catch(() => fail.current());
+  }, [mode, next]);
 
   return (
-    <AuthScreen mode="signin" content={
+    <AuthScreen mode={mode} content={
       <section aria-labelledby="auth-title" className="w-full">
         <h1 id="auth-title" className="text-[28px] font-medium leading-tight tracking-[-0.02em] sm:text-[32px]">
-          Redirecting to sign in…
+          {mode === "signup" ? "Redirecting to create your account…" : "Redirecting to sign in…"}
         </h1>
-        <p className="mt-2 text-[15px] text-ink2">Taking you to SELISE Blocks to sign in securely.</p>
+        <p role="status" className="mt-2 text-[15px] text-ink2">
+          {mode === "signup" ? "Taking you to SELISE Blocks to create your account." : "Taking you to SELISE Blocks to sign in securely."}
+        </p>
       </section>
     } />
   );

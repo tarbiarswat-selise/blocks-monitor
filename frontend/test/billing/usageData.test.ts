@@ -181,7 +181,7 @@ describe("the reads and writes over the billing function", () => {
     expect(isBillingMissing(new TypeError('Unknown function "billing".'))).toBe(true);
     expect(isBillingMissing(new FunctionError("timeout", "slow", "r"))).toBe(false);
     expect(billingErrorText(e)).toBe("This isn't available yet. Try again later.");
-    expect(billingErrorText(new FunctionError("forbidden", "You don't have access.", "r"))).toBe("Only the workspace owner can do this.");
+    expect(billingErrorText(new FunctionError("forbidden", "You don't have access.", "r"))).toBe("Only the account owner can do this.");
   });
 
   it("billing.plans.list", async () => {

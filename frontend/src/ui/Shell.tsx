@@ -18,15 +18,12 @@ import { useDemo, usePersona } from "@/state/store";
 import { usePlatformAccess } from "@/blocks/admin";
 import { adminMounted } from "@/blocks/config";
 import { guardRedirect, hasPlatformAccess, signInRedirect } from "@/blocks/guard";
-import { accountRoleLine } from "@/components/roles/permissionText";
 import { setNotice, signOut, signOutEverywhere, useSession } from "@/blocks/session";
 import { NoWorkspace } from "@/components/workspace/NoWorkspace";
 import { cn } from "@/lib/cn";
 import { MemberNotificationList } from "@/components/workspace/MemberNotifications";
-import { AccountWorkspaces, AccountWorkspacesFold, CreateWorkspaceDialog } from "@/components/workspace/WorkspaceSwitcher";
 import { TopBarSwitcher } from "@/components/project/ProjectSwitcher";
-import { useLeaveGuardWarm } from "@/components/project/leaveGuardStore";
-import { useCan, useCurrentWorkspace, useMe, useWorkspaces } from "@/state/workspaces";
+import { useCan, useCurrentWorkspace, useWorkspaces } from "@/state/workspaces";
 import { useBell } from "@/blocks/workspaces/bell";
 import { useDoorbell } from "@/blocks/realtime/doorbell";
 import { useBellArrivals } from "@/blocks/realtime/refresh";
@@ -71,13 +68,14 @@ export function canOpenBuild(step: JourneyStep | null | undefined): boolean {
   return step === "board" || step === "build" || step === "release";
 }
 
-/** The rail's New navigates to the /new form. */
+/** The rail's New opens the guided project start over the page (a plain click; a new tab still opens the /new form). */
 function startGuided(e: ReactMouseEvent) {
-  // Let the Link navigate normally to /new
-  return;
+  if (e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  openGuidedStart();
 }
 
-/** The nav items with their state on this page. New is always open: the workspace holds many projects. Build opens the
+/** The nav items with their state on this page. New is always open: a person has many projects. Build opens the
  *  active project's build (or the first project's). */
 function useNav() {
   const { pathname } = useLocation();
@@ -88,9 +86,8 @@ function useNav() {
   const access = usePlatformAccess();
   // the Admin entry only where the admin function is mounted (not on the Blocks host yet)
   const admin = adminMounted() && hasPlatformAccess(access);
-  // OIDC session: Build goes to /projects (pick a Blocks project first)
-  const isOidc = (() => { try { return !!globalThis.sessionStorage?.getItem("madp-oidc-session-v1"); } catch { return false; } })();
-  const items = NAV.map((n) => ({ ...n, to: n.label === "Build" && isOidc ? "/projects" : n.label === "Build" ? buildTarget(routeId, latestId) : n.to, active: n.match(pathname) || (isOidc && n.label === "Build" && pathname.startsWith("/project/")) }));
+  // Build is also the home of a Blocks project's own pages (/project/:id/*)
+  const items = NAV.map((n) => ({ ...n, to: n.label === "Build" ? buildTarget(routeId, latestId) : n.to, active: n.match(pathname) || (n.label === "Build" && pathname.startsWith("/project/")) }));
   return admin ? [...items, { to: "/admin", label: "Platform", text: () => t("shell.nav.platform", "Platform"), icon: ShieldCheck, active: /^\/admin(\/|$)/.test(pathname) }] : items;
 }
 
@@ -278,9 +275,9 @@ function useMedia(query: string) {
   return match;
 }
 
-/** Search the workspace: its active projects and their organisations, read from SELISE Blocks. Every hit opens the
+/** Search your projects: the active ones and their organisations, read from SELISE Blocks. Every hit opens the
  *  project where it stands. Ctrl+K (⌘K on a Mac) jumps here from anywhere. */
-function WorkspaceSearch() {
+function ProjectSearch() {
   const t = useT();
   const navigate = useNavigate();
   const projects = useProjectList();
@@ -333,7 +330,7 @@ function WorkspaceSearch() {
     <div className="min-w-0 flex-[1_1_0%] sm:relative">
       <label className="flex h-12 items-center gap-3 rounded-full bg-surface px-4 text-ink3 transition focus-within:ring-2 focus-within:ring-accent/40 sm:px-5 dark:ring-1 dark:ring-line">
         <Search size={18} className="shrink-0" />
-        <input ref={input} value={q} role="combobox" aria-label={t("shell.search.label", "Search the workspace")} aria-expanded={open} aria-controls={listId} aria-autocomplete="list"
+        <input ref={input} value={q} role="combobox" aria-label={t("shell.search.label", "Search your projects")} aria-expanded={open} aria-controls={listId} aria-autocomplete="list"
           aria-activedescendant={open && hits.length ? `${listId}-${at}` : undefined}
           onChange={(e) => { setQ(e.target.value); setActive(0); }} onFocus={() => setFocused(true)} onBlur={() => setFocused(false)} onKeyDown={onKeyDown}
           placeholder={phone ? t("shell.search.placeholderShort", "Search…") : t("shell.search.placeholder", "Search projects and clients…")}
@@ -428,9 +425,9 @@ export type ExportStatus = { kind: "idle" } | { kind: "running"; done: number; t
 export function exportStatusText(s: ExportStatus): string {
   switch (s.kind) {
     case "running": return t("shell.export.running", "Exporting… {done} of {total} record types", { done: s.done, total: s.total });
-    case "done": return t("shell.export.done", "Workspace exported");
+    case "done": return t("shell.export.done", "Your data is exported");
     case "failed": return s.message.endsWith("Try again.") ? s.message : t("shell.export.failed", "{message} Try again.", { message: s.message });
-    default: return t("shell.export.idle", "Export workspace");
+    default: return t("shell.export.idle", "Export your data");
   }
 }
 
@@ -438,7 +435,7 @@ export function exportStatusText(s: ExportStatus): string {
  *  progress (the file still downloads), and opening the menu again shows where it is. */
 export const useWorkspaceExport = create<{ status: ExportStatus }>(() => ({ status: { kind: "idle" } }));
 
-/** Starts the export of a workspace unless one is running; its progress and answer go to useWorkspaceExport. */
+/** Starts the export of the person's data (their one personal space) unless one is running; its progress and answer go to useWorkspaceExport. */
 export function startWorkspaceExport(workspace: { id: string; name: string }, run: typeof exportWorkspaceToFile = exportWorkspaceToFile): Promise<void> {
   if (useWorkspaceExport.getState().status.kind === "running") return Promise.resolve();
   const set = (status: ExportStatus) => useWorkspaceExport.setState({ status });
@@ -448,11 +445,11 @@ export function startWorkspaceExport(workspace: { id: string; name: string }, ru
     onProgress: (p: { done: number; total: number }) => set({ kind: "running", done: p.done, total: p.total }),
   }).then(
     (r) => set(r.ok ? { kind: "done" } : r.aborted ? { kind: "idle" } : { kind: "failed", message: r.message }),
-    () => set({ kind: "failed", message: t("shell.export.couldNotExport", "The workspace could not be exported.") }),
+    () => set({ kind: "failed", message: t("shell.export.couldNotExport", "Your data could not be exported.") }),
   );
 }
 
-/** The account menu's "Export workspace": the server op (owner permission) pages the records into one JSON file. */
+/** The account menu's "Export your data": the server op (owner permission) pages the person's records into one JSON file. */
 export function ExportWorkspaceItem() {
   useT();
   const canManage = useCan("workspace.manage");
@@ -479,9 +476,8 @@ export function themeMenuItem(theme: "light" | "dark") {
   return theme === "dark" ? { label: t("shell.theme.light", "Light mode"), Icon: Sun } : { label: t("shell.theme.dark", "Dark mode"), Icon: Moon };
 }
 
-/** The account button's second line: the person's role (Super admin, else their role in the open workspace; the
- *  workspace's own name is in the switcher at the top left); a placeholder while the workspaces load; nothing without a
- *  workspace. */
+/** The account button's second line: the person's platform role (Super admin); a placeholder while it loads; nothing for
+ *  a person without a platform role. */
 export function AccountRoleLine({ role, loading }: { role: string | null; loading: boolean }) {
   const t = useT();
   // ink2 on the hover fill keeps the line at AA
@@ -490,8 +486,8 @@ export function AccountRoleLine({ role, loading }: { role: string | null; loadin
   return <><span aria-hidden="true" className="mt-1 block h-3 w-24 animate-pulse rounded-full bg-surface2 motion-reduce:animate-none" /><span className="sr-only">{t("shell.account.loadingRole", "Loading your role")}</span></>;
 }
 
-/** The account menu's head: who is signed in, their e-mail, and their role (Super admin, else the workspace role) as a
- *  small chip beside the name (under it when the name is long). */
+/** The account menu's head: who is signed in, their e-mail, and their platform role (Super admin) as a small chip beside
+ *  the name (under it when the name is long). */
 export function AccountHeader({ name, initials, email, role }: { name: string; initials: string; email: string | null; role: string | null }) {
   return (
     <div className="flex items-center gap-3 px-3 pb-3 pt-2.5">
@@ -507,43 +503,32 @@ export function AccountHeader({ name, initials, email, role }: { name: string; i
   );
 }
 
-/** The person's button at the top right (avatar, name, their role) and its menu. From sm it has two columns: who
- *  they are and their account's items on the left, their workspaces to switch between on the right (as tall as the left
- *  column, its list scrolling inside). On a phone it is one column, the workspaces folded into a "Switch workspace" row. */
+/** The person's button at the top right (avatar, name, their platform role) and its menu: who they are, then their
+ *  account's items in one column. */
 export function AccountMenu() {
   const t = useT();
   const persona = usePersona();
   const theme = useDemo((s) => s.theme);
   const toggleTheme = useDemo((s) => s.toggleTheme);
   const themeItem = themeMenuItem(theme);
-  const me = useMe();
-  const workspace = useCurrentWorkspace();
-  const ready = useWorkspaces((s) => s.ready);
-  const customRoles = useWorkspaces((s) => s.customRoles);
   const isSuperAdmin = useSession((s) => s.profile?.isSuperAdmin ?? false);
   const platformAccess = usePlatformAccess();
   const platformAdmin = adminMounted() && hasPlatformAccess(platformAccess);
   const [signingOutAll, setSigningOutAll] = useState(false);
-  const [creating, setCreating] = useState(false);
   const phone = useMedia("(max-width: 639px)");
   const navigate = useNavigate();
   const { open, setOpen, box, trigger, panel } = usePopover();
   const { menu, onKeyDown } = useMenuKeys(open, () => setOpen(false), panel);
-  // switching workspace from a project page leaves the project: the guard reads what is open there meanwhile
-  useLeaveGuardWarm(open);
   if (!persona) return null;
-  // the role my permissions in the open workspace come from: my own row there (me), else my membership in the list
-  const roleKey = workspace ? (me?.workspaceId === workspace.id ? me.roleKey : workspace.roleKey) : null;
-  const roleLine = accountRoleLine({ isSuperAdmin, ready, roleKey, customRoles });
-  const roleLoading = !ready && !roleLine;
+  // only a platform role is named: every person works in their own space, so there is no other role to show
+  const roleLine = isSuperAdmin ? t("shell.account.superAdmin", "Super admin") : null;
+  const roleLoading = !platformAccess.ready && !roleLine;
   const signOutAll = async () => {
     setSigningOutAll(true);
     const r = await signOutEverywhere();
     if (!r.ok) setNotice(t("shell.account.signOutAllFailed", "Signed out on this device. Your other sessions could not be ended: {error}", { error: r.error }));
     navigate("/sign-in", { replace: true });
   };
-  const closeMenu = (refocus: boolean) => { setOpen(false); if (refocus) trigger.current?.focus(); };
-  const startCreate = () => { setOpen(false); setCreating(true); };
   const header = <AccountHeader name={persona.name} initials={persona.initials} email={persona.email || null} role={roleLine} />;
   const accountItems = (
     <>
@@ -575,33 +560,12 @@ export function AccountMenu() {
       </button>
       {open && (
         <Popover anchorRef={trigger} panelRef={menu} placement="bottom-end" mobileSheet onClose={() => setOpen(false)} role="menu" aria-label={t("shell.account.title", "Account")} onKeyDown={onKeyDown}
-          className={cn(MENU_PANEL, "scroll-thin", phone ? "w-80" : "w-[600px] max-w-[calc(100vw-16px)]")}>
-          {phone ? (
-            <>
-              {header}
-              <div className="my-1 h-px bg-line" />
-              <AccountWorkspacesFold close={closeMenu} onCreate={startCreate} />
-              <div className="my-1 h-px bg-line" />
-              {accountItems}
-            </>
-          ) : (
-            <div className="grid grid-cols-[17rem_minmax(0,1fr)]">
-              <div data-menu-column="">
-                {header}
-                <div className="my-1 h-px bg-line" />
-                {accountItems}
-              </div>
-              {/* the side column takes the left column's height: its content is laid over it, the list scrolling inside */}
-              <div data-menu-column="" className="relative ml-2 border-l border-line">
-                <div className="absolute inset-0 pl-2">
-                  <AccountWorkspaces variant="panel" close={closeMenu} onCreate={startCreate} />
-                </div>
-              </div>
-            </div>
-          )}
+          className={cn(MENU_PANEL, "scroll-thin", phone ? "w-80" : "w-[17rem] max-w-[calc(100vw-16px)]")}>
+          {header}
+          <div className="my-1 h-px bg-line" />
+          {accountItems}
         </Popover>
       )}
-      <CreateWorkspaceDialog open={creating} onClose={() => setCreating(false)} returnFocus={trigger} />
     </div>
   );
 }
@@ -623,10 +587,10 @@ function TopBar() {
   return (
     <div ref={bar} className="sticky top-0 z-30 -mx-4 flex items-center gap-2 bg-canvas px-4 pb-6 pt-5 sm:gap-4 md:-ml-2 md:-mr-6 md:pl-2 md:pr-6 lg:-ml-4 lg:-mr-8 lg:pl-4 lg:pr-8">
       <MobileNav />
-      {/* the project switcher on a project page, the workspace switcher elsewhere */}
+      {/* the project switcher on a project page; nothing elsewhere */}
       <TopBarSwitcher />
       {/* the search takes only the room the right-hand group leaves: no spacer, no empty band before the pill */}
-      <WorkspaceSearch />
+      <ProjectSearch />
       <SlowSavingHint />
       <RefreshingHint />
       <CreditPill />
@@ -712,14 +676,10 @@ export function Shell() {
   const reserve = floatingReservePx({ launcherShown: true });
   // focus and scrollIntoView stop above the floating assistant button
   useEffect(() => applyScrollPaddingBottom(document.documentElement, reserve), [reserve]);
-  // OIDC session: bypass all auth guards — the user authenticated via Blocks IAM
-  const hasOidcSession = (() => { try { const r = globalThis.sessionStorage?.getItem("madp-oidc-session-v1"); return r !== null && r !== undefined; } catch { return false; } })();
-  if (!hasOidcSession) {
-    if (mustChange) return <Navigate to={signInRedirect(pathname, search)} replace />;
-    if (status === "restoring" || (status === "signed-in" && !persona)) return <div className="min-h-screen bg-canvas" aria-busy="true" />;
-    const to = guardRedirect(pathname, search, status);
-    if (to || !persona) return <Navigate to={to ?? "/sign-in"} replace />;
-  }
+  if (mustChange) return <Navigate to={signInRedirect(pathname, search)} replace />;
+  if (status === "restoring" || (status === "signed-in" && !persona)) return <div className="min-h-screen bg-canvas" aria-busy="true" />;
+  const to = guardRedirect(pathname, search, status);
+  if (to || !persona) return <Navigate to={to ?? "/sign-in"} replace />;
   return (
     <FactoryIcons>
       <div className="flex min-h-screen bg-canvas">
@@ -731,7 +691,7 @@ export function Shell() {
         <main id="content" tabIndex={-1} style={{ "--shell-pb": `${Math.max(112, reserve)}px` } as CSSProperties} className="min-w-0 flex-1 px-4 pb-[var(--shell-pb)] outline-none md:pl-2 md:pr-6 lg:pl-4 lg:pr-8">
           <TopBar />
           {storageFailed && <StorageFailedBanner />}
-          {noWorkspace && !hasOidcSession && pathname !== "/settings" && !/^\/admin(\/|$)/.test(pathname) ? <NoWorkspace /> : <RouteBoundary key={pathname}><Outlet /></RouteBoundary>}
+          {noWorkspace && pathname !== "/settings" && !/^\/admin(\/|$)/.test(pathname) ? <NoWorkspace /> : <RouteBoundary key={pathname}><Outlet /></RouteBoundary>}
         </main>
         <AssistantLauncher />
         <ToastHost />

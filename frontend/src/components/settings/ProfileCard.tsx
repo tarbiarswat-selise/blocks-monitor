@@ -1,9 +1,9 @@
-/** Settings → You: the signed-in person as the workspace sees them (name, e-mail, role here). Read-only; the password
- *  is changed in the Password card below. */
+/** Settings → You: the signed-in person (name, e-mail, platform role). Read-only; the password is changed in the
+ *  Password card below. */
 import { useNavigate } from "react-router-dom";
 import { KeyRound, UserRound } from "lucide-react";
 import { useSession } from "@/blocks/session";
-import { initialsOf, useCurrentWorkspace, useMe } from "@/state/workspaces";
+import { initialsOf } from "@/state/workspaces";
 import { Avatar, Button, Card, Chip } from "@/ui/kit";
 import { LanguagePreference } from "@/i18n/LanguageSwitcher";
 import { useT } from "@/i18n";
@@ -12,8 +12,6 @@ export function ProfileCard() {
   const t = useT();
   const navigate = useNavigate();
   const profile = useSession((s) => s.profile);
-  const me = useMe();
-  const workspace = useCurrentWorkspace();
   if (!profile) return null;
   const name = profile.displayName || [profile.firstName].filter(Boolean).join(" ") || profile.email;
 
@@ -29,7 +27,6 @@ export function ProfileCard() {
             <div className="text-[13px] text-ink3 [overflow-wrap:anywhere]">{profile.email}</div>
           </div>
           <div className="flex flex-wrap items-center gap-2 sm:ml-auto">
-            {me && <Chip>{workspace ? t("settings.profile.roleIn", "{role} in {workspace}", { role: me.roleName, workspace: workspace.name }) : me.roleName}</Chip>}
             {profile.isSuperAdmin && <Chip tone="accent">{t("settings.profile.superAdmin", "Super admin")}</Chip>}
           </div>
         </div>

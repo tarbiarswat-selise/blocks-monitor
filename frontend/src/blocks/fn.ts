@@ -354,56 +354,9 @@ export function createFunctionCaller(
 /** Host A: our own origin (the Vite dev server), not the Blocks API. */
 export async function localPost(path: string, body: unknown): Promise<{ status: number; body: unknown; retryAfter?: string | null }> {
   const headers: Record<string, string> = { "content-type": "application/json", accept: "application/json" };
-  let t = getAccessToken();
-  // OIDC session token (from Blocks IAM login) or genesis-os token (from Blocks shell)
-  if (!t) {
-    try {
-      const { getOidcAccessToken } = await import("./oidcSession");
-      t = getOidcAccessToken();
-    } catch { /* ignore */ }
-  }
-  if (!t) {
-    try {
-      const store = (window as unknown as Record<string, unknown>).__GENESIS_AUTH_STORE__;
-      if (store && typeof store === "object" && "getState" in store) {
-        t = (store as { getState: () => Record<string, unknown> }).getState().accessToken as string | undefined;
-      }
-    } catch { /* ignore */ }
-  }
+  const t = getAccessToken();
   if (t) headers.authorization = "Bearer " + t;
-  // Per-project isolation: include the active project tenant
-  let hasProjectTenant = false;
-  try {
-    const { getActiveProjectTenant } = await import("./activeProject");
-    const pt = getActiveProjectTenant();
-    if (pt) { headers["x-blocks-project-tenant"] = pt; hasProjectTenant = true; }
-  } catch { /* ignore */ }
-  // OIDC session: suppress background calls (billing, admin, workspace) but allow:
-  // 1. Write ops (project.create, share.create, business.*, etc.)
-  // 2. All calls when inside an MADP project page (/p/:id/*)
-  try {
-    const oidc = sessionStorage.getItem("madp-oidc-session-v1");
-    if (oidc) {
-      const inMadpProject = /^\/p\/[^/]+/.test(window.location.pathname);
-      const parsed = typeof body === "object" ? body : JSON.parse(body as string);
-      const op = String((parsed as Record<string, unknown>)?.op || "");
-      // Don't send project tenant for ops that use the shared MADP tenant
-      const isSharedOp = op.startsWith("project.") || op.startsWith("workspace.");
-      if (isSharedOp) delete headers["x-blocks-project-tenant"];
-      if (!inMadpProject) {
-        if (!op.startsWith("project.") && !op.startsWith("share.") && !op.startsWith("business.") && !op.startsWith("delivery.") && !op.startsWith("scope.") && !op.startsWith("collab.") && !op.startsWith("workspace.")) {
-          return { status: 200, body: { ok: true, data: {
-            roles: [], assignments: [], permissions: [], workspaces: [], members: [],
-            workspace: null, subscription: null, credit: null, usage: null,
-            platformPermissions: [], accepted: [],
-          } }, retryAfter: null };
-        }
-      }
-    }
-  } catch { /* continue */ }
-  console.log("[localPost]", path, "token:", !!t, "tenant:", headers["x-blocks-project-tenant"] || "none", "page:", window.location.pathname);
   const res = await fetch(path, { method: "POST", credentials: "include", headers, body: JSON.stringify(body) });
-  console.log("[localPost]", path, "→", res.status);
   return { status: res.status, body: await res.json().catch(() => null), retryAfter: res.headers.get("retry-after") };
 }
 

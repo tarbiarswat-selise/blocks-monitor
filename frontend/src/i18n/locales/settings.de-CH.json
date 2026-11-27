@@ -2,16 +2,10 @@
   "view": {
     "chipYou": "Sie",
     "chipYouTitle": "Ihr Name, Ihre E-Mail-Adresse und Ihre Rolle",
-    "chipWorkspace": "Workspace",
-    "chipWorkspaceTitle": "Der Name des Workspace",
-    "chipTeam": "Team",
-    "chipTeamTitle": "Wer in diesem Workspace arbeitet",
     "chipPlan": "Abo",
     "chipPlanTitle": "Ihr Abo, Ihr Guthaben und Ihre Nutzung",
     "noCreditLeft": "Kein Guthaben mehr",
     "amountLeft": "{amount} übrig",
-    "chipRoles": "Rollen",
-    "chipRolesTitle": "Was jede Rolle darf",
     "chipDesign": "Screen-Designs",
     "chipDesignTitle": "Wie Ihre Screens gestaltet werden",
     "chipPassword": "Passwort",
@@ -20,15 +14,14 @@
     "connectTodo": "verbinden",
     "githubConnected": "GitHub ist verbunden",
     "connectGithub": "Verbinden Sie Ihr GitHub-Konto",
-    "workspaceFallback": "Workspace",
     "title": "Einstellungen",
-    "subtitle": "Ihr Konto, Ihr Team und wie Projekte in diesem Workspace laufen.",
-    "sectionsLabel": "Bereiche der Einstellungen"
+    "subtitle": "Ihr Konto, Ihr Abo und wie Ihre Projekte laufen.",
+    "sectionsLabel": "Bereiche der Einstellungen",
+    "accountFallback": "Ihr Konto"
   },
   "profile": {
     "title": "Sie",
     "changePassword": "Passwort ändern",
-    "roleIn": "{role} in {workspace}",
     "superAdmin": "Super-Admin"
   },
   "security": {
@@ -62,7 +55,7 @@
     "title": "Verbindungen",
     "connected": "Verbunden",
     "notConnected": "Nicht verbunden",
-    "intro": "Ihre eigenen Konten, mit denen das Team arbeitet. Sie gehören Ihnen, nicht dem Workspace.",
+    "intro": "Ihre eigenen Konten, mit denen MADP für Ihre Projekte arbeitet. Sie gehören Ihnen.",
     "checking": "Wird geprüft …",
     "checkFailed": "Die Verbindung konnte nicht geprüft werden.",
     "connectedAs": "Verbunden als",

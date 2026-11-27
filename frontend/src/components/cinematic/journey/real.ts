@@ -23,6 +23,7 @@ import type { DocRow } from "@/blocks/projects/docReads";
 import { uploadDocFile, type UploadPhase } from "@/blocks/projects/upload";
 import { CLIENT_DOCS_FOLDER } from "@/components/setup/shareModel";
 import { wakeSetupAgent } from "@/components/setup/agent/data";
+import { linkBlocksProject } from "@/components/blocksProject/blocksLink";
 
 /** A typed project name, or the reason it can't be one (the server's own check and words). */
 export function nameProblem(raw: string): string | null {
@@ -39,7 +40,9 @@ export async function createProject(ws: string, a: RealAnswers, requestId: strin
   putRows(ws, SCHEMA.project, [data.project]);
   if (data.scratchNote) putRows(ws, SCHEMA.note, [data.scratchNote]);
   if (data.briefNote) putRows(ws, SCHEMA.note, [data.briefNote]);
-  return String(data.project.ItemId);
+  const id = String(data.project.ItemId);
+  void linkBlocksProject({ id, name: String(data.project.Name ?? a.name), blocksProjectRef: data.project.BlocksProjectRef == null ? "" : String(data.project.BlocksProjectRef) });
+  return id;
 }
 
 /** Who it is for and the goal, saved as the guided start saves edited answers (the brief note follows). */

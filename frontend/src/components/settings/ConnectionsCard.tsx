@@ -19,7 +19,7 @@ export function ConnectionsCard() {
       <Card title={t("settings.connections.title", "Connections")} icon={<Link2 size={18} strokeWidth={1.75} />} bodyClassName="flex flex-col gap-4"
         action={status.isPending ? undefined : login ? <Chip tone="success">{t("settings.connections.connected", "Connected")}</Chip> : <Chip tone="neutral">{t("settings.connections.notConnected", "Not connected")}</Chip>}>
         <p className="max-w-[68ch] text-[14px] text-ink2">
-          {t("settings.connections.intro", "Your own accounts the team works with. They belong to you, not to the workspace.")}
+          {t("settings.connections.intro", "Your own accounts MADP works with for your projects. They belong to you.")}
         </p>
         <ul className="flex flex-col gap-3">
           <li className="flex flex-col gap-3 rounded-block bg-surface2 px-4 py-3 sm:flex-row sm:items-center">

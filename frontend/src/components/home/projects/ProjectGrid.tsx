@@ -3,7 +3,7 @@
  *  actions and the ⋯ menu. The whole card opens the project where it stands: its name is the link, stretched over
  *  the card; the menu, the quick actions and the waiting line sit above it and keep their own clicks. */
 import { Link } from "react-router-dom";
-import { AlertCircle, Rocket } from "lucide-react";
+import { AlertCircle, Boxes, Rocket } from "lucide-react";
 import type { ProjectRecord } from "@/blocks/projects";
 import { Bar, Chip } from "@/ui/kit";
 import { TypeChip } from "@/components/project/TypeChip";
@@ -60,6 +60,12 @@ export function ProjectCard({ project, ...act }: ProjectActions & { project: Pro
         )}
       </h3>
       {where(project) && <p className="mt-0.5 truncate text-[13px] text-ink3">{where(project)}</p>}
+      {!isDeleting && project.blocksProjectRef?.trim() && (
+        <Link to={`/project/${encodeURIComponent(project.blocksProjectRef.trim())}`}
+          className="relative z-10 mt-1 inline-flex w-fit items-center gap-1 text-[12px] font-medium text-ink3 hover:text-accent">
+          <Boxes size={12} strokeWidth={1.75} />{t("shell.projects.blocksProject", "SELISE Blocks project")}
+        </Link>
+      )}
 
       <div className="mt-4">
         <div className="flex items-baseline justify-between gap-3">

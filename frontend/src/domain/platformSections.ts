@@ -29,9 +29,9 @@ export const PLATFORM_GROUPS: readonly PlatformGroup[] = ["Organization", "Busin
 export const PLATFORM_SECTIONS: readonly PlatformSectionDef[] = [
   { key: "overview", label: "Overview", slug: "", group: null, anyOf: [],
     summary: "What the platform spends, how busy the engine is, and what waits for you." },
-  { key: "organizations", label: "Organizations", slug: "organizations", group: "Organization",
+  { key: "organizations", label: "Accounts", slug: "organizations", group: "Organization",
     anyOf: ["platform.orgs.manage", "platform.workspaces.view", "platform.workspaces.manage", "platform.workspaceRoles.view"],
-    summary: "Every organization on the platform, its members and its roles." },
+    summary: "Every account on the platform: its owner, plan and status." },
   // Accounts themselves (the IAM directory: invite, create, deactivate) stay with the super admin inside the section;
   // a platform.people.manage holder opens it for people's platform roles and organizations.
   { key: "people", label: "People", slug: "people", group: "Organization",

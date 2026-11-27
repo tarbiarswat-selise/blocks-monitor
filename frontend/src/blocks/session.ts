@@ -1,13 +1,13 @@
-// The signed-in session. Hosted mode validates Blocks IAM's secure HttpOnly cookie through the SDK;
-// the historical local adapter uses the same store contract through /api/auth/*. Neither stores
-// tokens in browser storage. Only the sign-out coordination flag is persisted here.
+// The signed-in session. Sign-in goes through Blocks developer IAM (OIDC, src/blocks/iamRedirect.ts); the server keeps the
+// tokens behind an HttpOnly session cookie and the browser validates it through /api/auth/* (hosted mode: the SDK).
+// No token is ever stored in browser storage. Only the sign-out coordination flag is persisted here.
 // This store must not import from @/state or @/data (the app identity bridge is src/state/identity.ts).
 import { create } from "zustand";
 import { bindTokenSource } from "./client";
 import { authCall } from "./http";
 import { iamMessage, type LoginFailure } from "./iamResult";
 import { queryClient } from "./queryClient";
-import { hostedLoginEnabled } from "./config";
+import { clearActiveProject } from "./activeProject";
 import { t } from "../i18n";
 
 export type { LoginFailure };
@@ -43,48 +43,19 @@ export interface SessionState {
   status: SessionStatus;
   profile: BlocksProfile | null;
   notice: string | null;
+  /** The person's single personal workspace, created by the server and named in /api/auth/session; undefined until
+   *  the server names one (the workspace store then keeps its own pick). Never chosen or switched in the browser. */
+  workspaceId?: string;
 }
 
-/** Check sessionStorage synchronously for a saved OIDC session so the very first render knows the user is signed in. */
-function initialSessionState(): SessionState {
-  try {
-    const raw = globalThis.sessionStorage?.getItem("madp-oidc-session-v1");
-    if (raw) {
-      const data = JSON.parse(raw) as { accessToken?: string; profile?: Record<string, unknown>; expiresAtMs?: number };
-      if (data.accessToken && data.profile && data.expiresAtMs && data.expiresAtMs > Date.now()) {
-        const ttl = data.expiresAtMs - Date.now();
-        if (typeof globalThis.setTimeout === "function") {
-          globalThis.setTimeout(() => {
-            globalThis.sessionStorage?.removeItem("madp-oidc-session-v1");
-            globalThis.sessionStorage?.removeItem("madp-active-blocks-project-v1");
-            window.location.href = "/";
-          }, ttl);
-        }
-        const p = data.profile;
-        return {
-          status: "signed-in",
-          profile: {
-            userId: String(p.userId || ""),
-            email: String(p.email || ""),
-            firstName: String(p.firstName || ""),
-            lastName: String(p.lastName || ""),
-            displayName: String(p.displayName || ""),
-            roles: Array.isArray(p.roles) ? p.roles : [],
-            permissions: Array.isArray(p.permissions) ? p.permissions : [],
-            isSuperAdmin: p.isSuperAdmin === true,
-          },
-          notice: null,
-        };
-      }
-      // Token expired — clear stale session
-      globalThis.sessionStorage.removeItem("madp-oidc-session-v1");
-      globalThis.sessionStorage.removeItem("madp-active-blocks-project-v1");
-    }
-  } catch { /* no sessionStorage or invalid data */ }
-  return { status: "restoring", profile: null, notice: null };
-}
+export const useSession = create<SessionState>(() => ({
+  status: "restoring",
+  profile: null,
+  notice: null,
+}));
 
-export const useSession = create<SessionState>(initialSessionState);
+/** The session's workspace as a partial state update: the id the server named, or cleared. */
+const workspaceOf = (session: { workspaceId?: string }): Pick<SessionState, "workspaceId"> => ({ workspaceId: session.workspaceId });
 
 let timer: ReturnType<typeof setTimeout> | null = null;
 let inflight: Promise<RefreshOutcome> | null = null;
@@ -165,8 +136,8 @@ function strings(v: unknown): string[] | null {
   return Array.isArray(v) && v.every((x) => typeof x === "string") ? (v as string[]) : null;
 }
 
-/** The server's {ok:true,data:{profile,expiresInSec}}; anything malformed is null (treated as unavailable). */
-function readSession(body: unknown): { profile: BlocksProfile; expiresInSec: number } | null {
+/** The server's {ok:true,data:{profile,expiresInSec,workspaceId?}}; anything malformed is null (treated as unavailable). */
+function readSession(body: unknown): { profile: BlocksProfile; expiresInSec: number; workspaceId?: string } | null {
   if (!isObject(body) || body.ok !== true || !isObject(body.data)) return null;
   const p = body.data.profile;
   const exp = body.data.expiresInSec;
@@ -198,6 +169,7 @@ function readSession(body: unknown): { profile: BlocksProfile; expiresInSec: num
       language: p.language === "en" || p.language === "de-CH" ? p.language : null,
     },
     expiresInSec: exp,
+    ...(typeof body.data.workspaceId === "string" && body.data.workspaceId ? { workspaceId: body.data.workspaceId } : {}),
   };
 }
 
@@ -261,20 +233,14 @@ function clearLocal(notice: string | null, broadcast: boolean): void {
   generation++;
   stopTimer();
   retryAttempt = 0;
-  useSession.setState({ status: "signed-out", profile: null, notice });
+  useSession.setState({ status: "signed-out", profile: null, notice, workspaceId: undefined });
+  clearActiveProject(); // the Blocks project page context belongs to the person who opened it
   queryClient.clear(); // nothing from the previous person survives
   if (broadcast) broadcastSignedOut();
 }
 
-/** End the session locally with no server call. Skip when OIDC session is active (API failures don't mean signed out). */
+/** End the session locally with no server call. */
 export function endSession(notice: string | null): void {
-  try {
-    const raw = globalThis.sessionStorage?.getItem("madp-oidc-session-v1");
-    if (raw) {
-      const data = JSON.parse(raw) as { expiresAtMs?: number };
-      if (data.expiresAtMs && data.expiresAtMs > Date.now()) return; // OIDC session is valid — don't sign out
-    }
-  } catch { /* ignore */ }
   clearLocal(notice, true);
 }
 
@@ -309,7 +275,7 @@ async function callRefresh(): Promise<RefreshOutcome> {
   const session = answer.status === 200 ? readSession(answer.body) : null;
   if (!session) return "unreachable";
   retryAttempt = 0;
-  useSession.setState({ profile: session.profile });
+  useSession.setState({ profile: session.profile, ...workspaceOf(session) });
   scheduleRefresh(session.expiresInSec);
   return "ok";
 }
@@ -334,14 +300,6 @@ export function whenRefreshSettled(): Promise<void> {
  * A 401 ends the session with the calm message. Always resolves undefined (the browser holds no token).
  */
 export async function refreshNow(): Promise<string | undefined> {
-  // OIDC session: never end the session from a refresh failure — the OIDC token is the source of truth
-  try {
-    const raw = globalThis.sessionStorage?.getItem("madp-oidc-session-v1");
-    if (raw) {
-      const data = JSON.parse(raw) as { accessToken?: string; expiresAtMs?: number };
-      if (data.accessToken && data.expiresAtMs && data.expiresAtMs > Date.now()) return data.accessToken;
-    }
-  } catch { /* ignore */ }
   const gen = generation;
   const outcome = await refreshOnce();
   if (gen !== generation) return undefined;
@@ -363,7 +321,7 @@ export async function reloadProfile(): Promise<boolean> {
   const answer = await authCall("GET", "session");
   const session = answer?.status === 200 ? readSession(answer.body) : null;
   if (!session) return false;
-  useSession.setState({ profile: session.profile });
+  useSession.setState({ profile: session.profile, ...workspaceOf(session) });
   return true;
 }
 
@@ -391,7 +349,7 @@ export async function signIn(input: {
     generation++;
     clearSignOutPending();
     retryAttempt = 0;
-    useSession.setState({ status: "signed-in", profile: session.profile, notice: null });
+    useSession.setState({ status: "signed-in", profile: session.profile, notice: null, ...workspaceOf(session) });
     scheduleRefresh(session.expiresInSec);
     return { ok: true, profile: session.profile };
   }
@@ -409,26 +367,8 @@ export async function signIn(input: {
  *  (RESTORE_RETRIES, the keep-alive's backoff), then the person is signed out here with a notice that says why. */
 export async function restoreSession(afterCallback = false): Promise<void> {
   dropLegacyTokens();
-  // Skip on the callback page — the OIDC callback handler sets the session directly.
+  // IAM's callback must set the cookie before a session restoration is attempted (the callback page restores afterwards).
   if (!afterCallback && globalThis.location?.pathname === "/login/callback") return;
-  // If an OIDC session exists, use it directly — no /api/auth/session, no workspace bootstrap.
-  // The OIDC token is the single source of truth for auth.
-  try {
-    const { readOidcSession } = await import("./oidcSession");
-    const oidc = readOidcSession();
-    if (oidc) {
-      const p = oidc.profile;
-      const session = readSession({ ok: true, data: { profile: p, expiresInSec: Math.round((oidc.expiresAtMs - Date.now()) / 1000) } });
-      if (session) {
-        generation++;
-        clearSignOutPending();
-        retryAttempt = 0;
-        useSession.setState({ status: "signed-in", profile: session.profile, notice: null });
-        // Don't schedule refresh — no /api/auth/session to ping. The OIDC token has its own expiry.
-        return;
-      }
-    }
-  } catch { /* oidcSession not available, continue normally */ }
   // A freshly validated hosted login supersedes an interrupted earlier sign-out.
   if (afterCallback) clearSignOutPending();
   if (isSignOutPending()) {
@@ -453,7 +393,7 @@ export async function restoreSession(afterCallback = false): Promise<void> {
     return;
   }
   retryAttempt = 0;
-  useSession.setState({ status: "signed-in", profile: session.profile, notice: null });
+  useSession.setState({ status: "signed-in", profile: session.profile, notice: null, ...workspaceOf(session) });
   scheduleRefresh(session.expiresInSec);
 }
 

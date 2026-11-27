@@ -79,22 +79,22 @@ describe("Roles & permissions", () => {
   });
 });
 
-describe("Organizations", () => {
-  it("lists every organization with plan, members, owner and status", () => {
+describe("Accounts (the organizations section)", () => {
+  it("lists every account with plan, owner and status, and no member counts", () => {
     const html = render(createElement(OrganizationsSection), SUPER);
-    expect(html).toContain("2 organizations");
+    expect(html).toContain("2 accounts");
     expect(html).toContain("Northwind");
     expect(html).toContain("Classic");
-    expect(html).toContain("3 members");
+    expect(html).not.toContain("3 members");
     expect(html).toContain("Owner: Owner One");
     expect(html).toContain("No plan yet");
-    expect(html).toContain("No owner yet");
+    expect(html).toContain("No owner");
     expect(html).toContain('aria-label="Open Harbor"');
   });
 
-  it("refuses a person without an organizations permission", () => {
+  it("refuses a person without an accounts permission", () => {
     const html = render(createElement(OrganizationsSection), NOBODY);
-    expect(html).toContain("Organizations need a platform role");
+    expect(html).toContain("Accounts need a platform role");
     expect(html).not.toContain("Northwind");
   });
 });

@@ -26,6 +26,7 @@ import { cn } from "@/lib/cn";
 import { t, useT } from "@/i18n";
 import { AboutStep, GoalStep, KindStep, ReadyStep, StepHeading, WhereExistingStep, WhereNewStep } from "./GuidedSteps";
 import { Illustration } from "@/components/setup/SetupWindow";
+import { linkBlocksProject } from "@/components/blocksProject/blocksLink";
 import { closeGuidedStart, finishGuidedStart, goToStep, hasAnswers, loadGuidedDraft, setAnswers, useGuidedStart } from "./store";
 
 export { openGuidedStart } from "./store";
@@ -121,6 +122,7 @@ function GuidedStartDialog() {
       (r) => {
         requestId.current = null;
         finishGuidedStart();
+        void linkBlocksProject(r.project);
         navigate(`/p/${r.project.id}/business`);
       },
       (e: unknown) => setFailure(isNotConfigured(e) ? NOT_CONFIGURED_MESSAGE : messageFor(e)),

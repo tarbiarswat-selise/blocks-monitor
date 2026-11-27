@@ -1,18 +1,12 @@
-// Settings → Workspace: the form state (who edits, when Save is possible, why a name is refused), the card rendered for an
-// admin and for a viewer, and a saved name reaching the cached workspace lists the top bar is built from (no reload).
-import { renderToStaticMarkup } from "react-dom/server";
-import { MemoryRouter } from "react-router-dom";
+// The workspace.rename op (server side, no longer offered in the UI: every person has one space they never see): a saved
+// name reaching the cached workspace lists.
 import { QueryClient, QueryObserver } from "@tanstack/react-query";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { WORKSPACE_PERMISSIONS } from "../../src/domain/rbac";
-import { workspacePermissionsFor } from "../../src/domain/roles";
 
 const fn = vi.hoisted(() => ({ callFunction: vi.fn() }));
 vi.mock("../../src/blocks/fn", async (orig) => ({ ...(await orig<typeof import("../../src/blocks/fn")>()), callFunction: fn.callFunction }));
 
 const { FunctionError } = await import("../../src/blocks/fn");
-const { RENAME_ADMIN_ONLY, RENAME_SUSPENDED, workspaceNameForm } = await import("../../src/components/settings/workspaceNameForm");
-const { WorkspaceNameSection } = await import("../../src/components/settings/WorkspaceNameCard");
 const { resetWorkspaceStore } = await import("../../src/blocks/workspaces/store");
 const { applyWorkspaceName, meKeys } = await import("../../src/blocks/workspaces/queries");
 const { renameWorkspace } = await import("../../src/blocks/workspaces/ops");
@@ -21,83 +15,12 @@ const { useSession } = await import("../../src/blocks/session");
 
 const WS = "ws-1";
 const UID = "user-1";
-const OWNER = [...WORKSPACE_PERMISSIONS];
-const VIEWER = workspacePermissionsFor({ roleKey: "viewer", customRoles: [] });
-const MEMBER = workspacePermissionsFor({ roleKey: "member", customRoles: [] });
 
 afterEach(() => {
   resetWorkspaceStore(false);
   queryClient.clear();
   fn.callFunction.mockReset();
   useSession.setState({ profile: null } as never);
-});
-
-describe("the workspace name form", () => {
-  const base = { current: "Northwind Lab", draft: "Northwind Lab", permissions: OWNER, status: "active", saving: false };
-
-  it("a Workspace admin edits; Save waits for a real change", () => {
-    expect(workspaceNameForm(base)).toEqual({ mode: "edit", readOnlyReason: null, dirty: false, problem: null, canSave: false, value: "Northwind Lab" });
-    expect(workspaceNameForm({ ...base, draft: "  Northwind Lab " })).toMatchObject({ dirty: false, canSave: false });
-    expect(workspaceNameForm({ ...base, draft: " Northwind App Center " })).toMatchObject({ dirty: true, canSave: true, value: "Northwind App Center", problem: null });
-    expect(workspaceNameForm({ ...base, draft: "Northwind App Center", saving: true })).toMatchObject({ canSave: false });
-  });
-
-  it("explains a refused name under the field and keeps Save off", () => {
-    expect(workspaceNameForm({ ...base, draft: "S" })).toMatchObject({ canSave: false, value: null, problem: "Use 2 to 60 characters for the workspace name." });
-    expect(workspaceNameForm({ ...base, draft: "x".repeat(61) })).toMatchObject({ canSave: false, problem: "Use 2 to 60 characters for the workspace name." });
-    expect(workspaceNameForm({ ...base, draft: "Two\tparts" })).toMatchObject({ canSave: false, problem: expect.stringContaining("control characters") });
-  });
-
-  it("members and viewers read the name; a suspended workspace is read-only for everyone", () => {
-    expect(workspaceNameForm({ ...base, permissions: VIEWER, draft: "Changed" })).toMatchObject({ mode: "read", readOnlyReason: RENAME_ADMIN_ONLY, canSave: false, problem: null });
-    expect(workspaceNameForm({ ...base, permissions: MEMBER })).toMatchObject({ mode: "read", readOnlyReason: RENAME_ADMIN_ONLY });
-    expect(workspaceNameForm({ ...base, status: "suspended" })).toMatchObject({ mode: "read", readOnlyReason: RENAME_SUSPENDED, canSave: false });
-  });
-});
-
-// zustand's server snapshot is the store's initial state, so the card is rendered through its props-driven section.
-const render = (permissions: readonly string[], status = "active", ready = true) =>
-  renderToStaticMarkup(
-    <MemoryRouter>
-      <WorkspaceNameSection ready={ready} permissions={permissions} workspace={{ id: WS, name: "Northwind Lab", status }} />
-    </MemoryRouter>,
-  );
-
-describe("the Settings card", () => {
-  it("gives a Workspace admin the name field and the primary Save button (off until the name changes)", () => {
-    const html = render(OWNER);
-    expect(html).toContain('id="workspace"');
-    expect(html).toMatch(/<label for="workspace-name"[^>]*>Workspace name<\/label>/);
-    expect(html).toMatch(/<input id="workspace-name" maxLength="60"[^>]*value="Northwind Lab"\/>/);
-    expect(html).toMatch(/<button type="submit" disabled=""[^>]*\bbg-accent text-white\b[^>]*>Save<\/button>/);
-  });
-
-  it("shows a viewer the name read-only, with no field and no Save", () => {
-    const html = render(VIEWER);
-    expect(html).toContain("Northwind Lab");
-    expect(html).not.toContain("<input");
-    expect(html).not.toContain(">Save<");
-    expect(html).toContain(RENAME_ADMIN_ONLY);
-  });
-
-  it("is read-only in a suspended workspace, even for its admin", () => {
-    const html = render(OWNER, "suspended");
-    expect(html).not.toContain("<input");
-    expect(html).toContain(RENAME_SUSPENDED.replace("'", "&#x27;"));
-  });
-
-  it("shows a placeholder until the workspace snapshot is ready", () => {
-    const html = render(OWNER, "active", false);
-    expect(html).toContain('aria-label="Loading the workspace"');
-    expect(html).not.toContain("<input");
-  });
-
-  it("is placed in Settings between You and Team, with a section chip", async () => {
-    const fs = await import("node:fs");
-    const view = fs.readFileSync(new URL("../../src/components/settings/SettingsView.tsx", import.meta.url), "utf8");
-    expect(view).toMatch(/<ProfileCard \/>\s*<WorkspaceNameCard \/>\s*<TeamCard \/>/);
-    expect(view).toContain('"#workspace"');
-  });
 });
 
 describe("a saved name everywhere at once", () => {
