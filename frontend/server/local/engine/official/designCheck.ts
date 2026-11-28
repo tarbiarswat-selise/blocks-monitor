@@ -76,7 +76,7 @@ export interface DesignCheckDeps {
 }
 
 const defaultLaunch = async (): Promise<Browser> => {
-  const pw = (await import("playwright")) as unknown as { chromium: { launch(o: { headless: boolean }): Promise<Browser> } };
+  const pw = (await import("playwright-core")) as unknown as { chromium: { launch(o: { headless: boolean }): Promise<Browser> } };
   return pw.chromium.launch({ headless: true });
 };
 
