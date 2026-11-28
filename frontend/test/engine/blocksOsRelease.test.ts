@@ -14,7 +14,12 @@ import {
   usesBlocksOs,
   verdictOf,
   withBlocksOsHosts,
+  withPublicDefaults,
+  appBuildArgs,
+  enableAutoDeploy,
   type BlocksOsClient,
+  type ProductIdentity,
+  type ProductIdentityFn,
 } from "../../server/local/engine/official/blocksOsRelease.ts";
 import type { Exec } from "../../server/local/engine/official/attach.ts";
 import { JobFailure, type JobRun } from "../../server/local/engine/run.ts";
@@ -26,17 +31,18 @@ const TOKEN = "gho_SECRET_TOKEN_never_shown";
 type Call = { service: string; method: string; path: string; body?: unknown };
 
 /** A Blocks Release + OS that answers like the real services (envelopes as in blocks-release BaseApiResponse). */
-function fakeBlocks(o: { connected?: boolean; deployed?: boolean; auto?: boolean; statuses?: string[]; existingRepo?: boolean } = {}) {
+function fakeBlocks(o: { connected?: boolean; deployed?: boolean; auto?: boolean; statuses?: string[]; existingRepo?: boolean; secrets?: Record<string, string> | "error"; autoSticks?: boolean; stored?: Record<string, unknown>; events?: Array<Record<string, string>> } = {}) {
   const calls: Call[] = [];
   let linked = false;
   let deployed = o.deployed ?? false;
   let auto = o.auto ?? false;
+  let secretSet: Record<string, string> | null = o.secrets === "error" ? null : (o.secrets ?? null);
   const statuses = [...(o.statuses ?? ["Running", "Succeeded"])];
   const ghRepo = { id: 4242, name: "ludo-abc123", full_name: "alice/ludo-abc123", html_url: "https://github.com/alice/ludo-abc123" };
   const releaseRow = () => ({
     itemId: "rel-1", repoName: ghRepo.full_name, branch: "dev", repoUrl: ghRepo.html_url, SourceRepoId: String(ghRepo.id),
     deploymentType: auto ? "Auto" : "Manual", deployedNamespace: deployed ? "ns-1" : "",
-    defaultDeploymentUrl: deployed ? "https://ludo-xyz.dev.blocksdevelopers.com" : "",
+    defaultDeploymentUrl: "https://ludo-xyz.dev.blocksdevelopers.com",
   });
   const client: BlocksOsClient = {
     tenantId: TENANT,
@@ -66,20 +72,46 @@ function fakeBlocks(o: { connected?: boolean; deployed?: boolean; auto?: boolean
           deployed = true;
           return { status: 200, json: { isSuccess: true, data: { buildId: "b-first" } } };
         case "release POST /Build/repo-settings-update":
+          // the real service answers isSuccess true with "Failed to update." when its write did not go through
+          if (o.autoSticks === false) return { status: 200, json: { isSuccess: true, message: "Failed to update." } };
           auto = (body as { DeploymentType?: string }).DeploymentType === "Auto";
-          return { status: 200, json: { isSuccess: true } };
+          return { status: 200, json: { isSuccess: true, message: "Repository updated successfully." } };
         case "release GET /Build/repo-details":
-          return { status: 200, json: { isSuccess: true, data: { Repo: releaseRow(), Build: [{ itemId: "b-hook", commitId: "abc1234", createdDate: new Date().toISOString(), status: "Running" }], TotalCount: 1 } } };
+          return { status: 200, json: { isSuccess: true, data: { repo: { ...releaseRow(), ...(o.stored ?? {}) }, build: [{ itemId: "b-hook", commitId: "abc1234", createdDate: new Date().toISOString(), status: "Running" }], totalCount: 1 } } };
+        case "release GET /RepoSecret/value":
+          if (o.secrets === "error") return { status: 500, json: { isSuccess: false, message: "vault unavailable" } };
+          return secretSet ? { status: 200, json: { isSuccess: true, data: { repoId: "rel-1", secretId: "s-1", secrets: secretSet } } } : { status: 404, json: { isSuccess: false, errors: { code: "NO_SECRET_FOR_REPO" } } };
+        case "release POST /RepoSecret/save":
+          secretSet = { ...(body as { Secrets: Record<string, string> }).Secrets };
+          return { status: 200, json: { isSuccess: true, data: { repoId: "rel-1", secretId: "s-1", keyCount: Object.keys(secretSet).length, created: true } } };
         case "release POST /Build/manual":
           return { status: 200, json: { isSuccess: true, data: { buildId: "b-manual" } } };
         case "release GET /Build":
-          return { status: 200, json: { isSuccess: true, data: { status: statuses.length > 1 ? statuses.shift() : statuses[0] } } };
+          return { status: 200, json: { isSuccess: true, data: { status: statuses.length > 1 ? statuses.shift() : statuses[0], events: o.events ?? [] } } };
       }
       return { status: 404, json: {} };
     },
   };
-  return { client, calls };
+  return { client, calls, secretSet: () => secretSet };
 }
+
+const CLIENT_SECRET = "svc-secret-value-never-shown";
+const SESSION = "session-secret-value-0123456789abcdef";
+const IDENTITY: ProductIdentity = {
+  oidcClientId: "oidc-public-1",
+  serviceClientId: "svc-client-1",
+  serviceClientSecret: CLIENT_SECRET,
+  sessionSecret: SESSION,
+  apiBaseUrl: "https://blocksapi.dev.slsblx.com",
+  appDomain: "https://ludo-xyz.dev.blocksdevelopers.com",
+  oidcUrl: "https://dev-iam.blocksdevelopers.com",
+  oidcScope: "openid profile offline_access",
+};
+const identityCalls: Array<Record<string, unknown>> = [];
+const fakeIdentity: ProductIdentityFn = async (o) => {
+  identityCalls.push({ ...o, client: undefined, log: undefined });
+  return IDENTITY;
+};
 
 /** A git that records its calls (and the env of each). */
 function fakeGit(o: { pushCode?: number } = {}) {
@@ -122,7 +154,7 @@ function fakeRun(project: Record<string, unknown> = {}) {
   return { run, updates, logs, steps, step: async (_p: number, l: string) => void steps.push(l) };
 }
 
-const fast = { sleep: async () => undefined, pollMs: 0, probe: async () => 200 };
+const fast = { sleep: async () => undefined, pollMs: 0, probe: async () => 200, identity: fakeIdentity };
 
 describe("Blocks OS release flow", () => {
   it("first deploy: GitHub check, new private repo, link, push with the credential in env only, run-build, Auto, poll, URL", async () => {
@@ -202,6 +234,166 @@ describe("Blocks OS release flow", () => {
     const err = await deployOnBlocksOs(r.run, { registry, name: "ludo-abc123" }, r.step, { ...fast, now: () => (t += 60_000), timeoutMs: 5 * 60_000, client: fakeBlocks({ statuses: ["Running"] }).client, exec: fakeGit().exec }).catch((e: unknown) => e);
     expect((err as JobFailure).code).toBe("blocks_os.deploy");
     expect(deployStateOf(r.run.p.project.BlocksOsDeployState)?.error).toBe("timeout");
+  });
+});
+
+const DOCKERFILE = [
+  "ARG ci_build=dev",
+  "ARG VITE_BLOCKS_API_URL=https://api.seliseblocks.com",
+  `ARG VITE_BLOCKS_X_BLOCKS_KEY=${TENANT}`,
+  "ARG VITE_BLOCKS_APP_DOMAIN=https://dev-ludostar.seliseblocks.com",
+  "ARG VITE_BLOCKS_OIDC_URL=https://iam.seliseblocks.com",
+  "ARG VITE_BLOCKS_OIDC_CLIENT_ID=",
+  'ARG VITE_BLOCKS_OIDC_SCOPE="openid profile"',
+  "FROM node AS run",
+  `ARG BLOCKS_TENANT_ID=${TENANT}`,
+  "ARG BLOCKS_API_URL=https://api.seliseblocks.com",
+  "ARG BLOCKS_CLIENT_ID",
+  "ARG BLOCKS_CLIENT_SECRET",
+  "ARG SESSION_SECRET",
+  "ARG APP_ORIGINS",
+  "ARG SECURE_COOKIES=true",
+  "ARG VITE_BLOCKS_OIDC_CLIENT_ID=",
+  "ARG VITE_BLOCKS_API_URL=https://api.seliseblocks.com",
+  "",
+].join("\n");
+
+describe("Blocks OS release: the app's build arguments", () => {
+  it("before the first build: identity -> the repo's secret set (every build arg), public defaults committed, then push and run-build", async () => {
+    identityCalls.length = 0;
+    const repoDir = path.join(tmp, "ludo-abc123");
+    fs.mkdirSync(path.join(repoDir, "scripts"), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, "Dockerfile"), DOCKERFILE);
+    fs.writeFileSync(path.join(repoDir, "scripts", "data-sync.mjs"), 'const SERVICE_ROLE = process.env.MF_BLOCKS_BROKER_URL && process.env.MF_BLOCKS_DATA_SERVICE_ROLE || "ludo-svc";\n');
+    const b = fakeBlocks();
+    const g = fakeGit();
+    const r = fakeRun();
+    await deployOnBlocksOs(r.run, { registry, name: "ludo-abc123" }, r.step, { ...fast, client: b.client, exec: g.exec });
+
+    // the identity is asked for with the Release repo's deployment domain, the product's folder and its service role
+    expect(identityCalls[0]).toMatchObject({ projectId: "p1", name: "ludo-abc123", dir: tmp, appDomain: "https://ludo-xyz.dev.blocksdevelopers.com", serviceRole: "ludo-svc" });
+
+    // every build argument in the secret set, saved before the build
+    expect(b.secretSet()).toEqual({
+      VITE_BLOCKS_API_URL: "https://blocksapi.dev.slsblx.com",
+      VITE_BLOCKS_X_BLOCKS_KEY: TENANT,
+      VITE_BLOCKS_APP_DOMAIN: "https://ludo-xyz.dev.blocksdevelopers.com",
+      VITE_BLOCKS_OIDC_URL: "https://dev-iam.blocksdevelopers.com",
+      VITE_BLOCKS_OIDC_CLIENT_ID: "oidc-public-1",
+      VITE_BLOCKS_OIDC_SCOPE: "openid profile",
+      BLOCKS_TENANT_ID: TENANT,
+      BLOCKS_API_URL: "https://blocksapi.dev.slsblx.com",
+      SECURE_COOKIES: "true",
+      BLOCKS_CLIENT_ID: "svc-client-1",
+      BLOCKS_CLIENT_SECRET: CLIENT_SECRET,
+      SESSION_SECRET: SESSION,
+      APP_ORIGINS: "https://ludo-xyz.dev.blocksdevelopers.com",
+    });
+    const seq = b.calls.map((c) => `${c.method} ${c.path.replace(/\?.*$/, "")}`);
+    expect(seq.indexOf("POST /RepoSecret/save")).toBeGreaterThan(seq.indexOf("POST /Project/AddAsset"));
+    expect(seq.indexOf("POST /RepoSecret/save")).toBeLessThan(seq.indexOf("POST /Build/run-build"));
+
+    // the Dockerfile's public defaults point at the project; no secret ever reaches the repository
+    const df = fs.readFileSync(path.join(repoDir, "Dockerfile"), "utf8");
+    expect(df).toContain("ARG VITE_BLOCKS_API_URL=https://blocksapi.dev.slsblx.com\n");
+    expect(df).toContain("ARG BLOCKS_API_URL=https://blocksapi.dev.slsblx.com\n");
+    expect(df).toContain("ARG VITE_BLOCKS_APP_DOMAIN=https://ludo-xyz.dev.blocksdevelopers.com\n");
+    expect(df).toContain("ARG VITE_BLOCKS_OIDC_URL=https://dev-iam.blocksdevelopers.com\n");
+    expect(df.match(/ARG VITE_BLOCKS_OIDC_CLIENT_ID=oidc-public-1\n/g)).toHaveLength(2);
+    expect(df).toContain("ARG BLOCKS_CLIENT_ID\n");
+    expect(df).toContain("ARG BLOCKS_CLIENT_SECRET\nARG SESSION_SECRET\n");
+    expect(df).not.toContain(CLIENT_SECRET);
+    expect(df).not.toContain(SESSION);
+    const gitSeq = g.calls.map((c) => c.args.slice(3, 4)[0]);
+    expect(gitSeq.indexOf("commit")).toBeGreaterThan(-1);
+    expect(gitSeq.indexOf("commit")).toBeLessThan(gitSeq.indexOf("push"));
+
+    // secrets: never in a log line, a step, a state write or a git argument
+    const seen = [...r.logs, ...r.steps, JSON.stringify(r.updates), ...g.calls.map((c) => c.args.join(" "))].join("\n");
+    expect(seen).not.toContain(CLIENT_SECRET);
+    expect(seen).not.toContain(SESSION);
+    expect(r.logs.join("\n")).toContain("build settings saved (");
+  });
+
+  it("later deploys merge over the person's own keys and save nothing when the set is already right", async () => {
+    const mine = { EXTRA_FLAG: "kept", VITE_BLOCKS_API_URL: "https://api.seliseblocks.com" };
+    const b = fakeBlocks({ deployed: true, auto: true, existingRepo: true, secrets: mine });
+    const r = fakeRun({ BlocksOsDeployState: JSON.stringify({ repoFullName: "alice/ludo-abc123" }) });
+    await deployOnBlocksOs(r.run, { registry, name: "ludo-abc123" }, r.step, { ...fast, client: b.client, exec: fakeGit().exec });
+    expect(b.secretSet()).toMatchObject({ EXTRA_FLAG: "kept", VITE_BLOCKS_API_URL: "https://blocksapi.dev.slsblx.com", SESSION_SECRET: SESSION });
+
+    const again = fakeBlocks({ deployed: true, auto: true, existingRepo: true, secrets: b.secretSet()! });
+    await deployOnBlocksOs(fakeRun().run, { registry, name: "ludo-abc123" }, r.step, { ...fast, client: again.client, exec: fakeGit().exec });
+    expect(again.calls.some((c) => c.path === "/RepoSecret/save")).toBe(false);
+  });
+
+  it("a secret set that cannot be read is never overwritten: the job stops before any push or build", async () => {
+    const b = fakeBlocks({ secrets: "error" });
+    const g = fakeGit();
+    const r = fakeRun();
+    const err = await deployOnBlocksOs(r.run, { registry, name: "ludo-abc123" }, r.step, { ...fast, client: b.client, exec: g.exec }).catch((e: unknown) => e);
+    expect((err as JobFailure).code).toBe("blocks_os.build_args");
+    expect(b.calls.some((c) => c.path === "/RepoSecret/save" || c.path === "/Build/run-build")).toBe(false);
+    expect(g.calls.some((c) => c.args.includes("push"))).toBe(false);
+  });
+
+  it("appBuildArgs refuses an incomplete identity; withPublicDefaults only touches declared public keys", () => {
+    expect(() => appBuildArgs({ ...IDENTITY, serviceClientSecret: "" }, { tenantId: TENANT, appDomain: "x.example", env: {} })).toThrow(/BLOCKS_CLIENT_SECRET/);
+    const args = appBuildArgs(IDENTITY, { tenantId: TENANT, appDomain: "ludo.example/", origins: ["https://ludo.example", "custom.example"], env: {} });
+    expect(args.APP_ORIGINS).toBe("https://ludo.example,https://custom.example");
+    expect(args.VITE_BLOCKS_APP_DOMAIN).toBe("https://ludo.example");
+    const env = "VITE_BLOCKS_API_URL=https://api.seliseblocks.com\nBLOCKS_CLIENT_SECRET=\nVITE_BLOCKS_OIDC_SCOPE=openid profile\n";
+    expect(withPublicDefaults(env, { VITE_BLOCKS_API_URL: "https://a.example", VITE_BLOCKS_OIDC_SCOPE: "openid profile" }, "dotenv")).toBe('VITE_BLOCKS_API_URL=https://a.example\nBLOCKS_CLIENT_SECRET=\nVITE_BLOCKS_OIDC_SCOPE="openid profile"\n');
+  });
+});
+
+describe("Blocks OS release: automatic deploys and the smoke test", () => {
+  const rel = { id: "rel-1", name: "alice/ludo-abc123", branch: "dev", url: "", deploymentType: "Manual", deployed: true, appUrl: "", defaultUrl: "", customUrl: "" };
+
+  it("Auto is sent with the repo's whole stored settings and checked by reading the repo back", async () => {
+    const stored = { deploySettings: { hostingProvider: { id: "prov-9" }, region: { id: "reg-9" }, machineConfig: { id: "m-9" } }, customDeploymentUrl: "ludo.example", isCustomDomainOnly: false };
+    const b = fakeBlocks({ deployed: true, stored });
+    expect(await enableAutoDeploy(b.client, rel, { hostingProviderId: "prov-1" }, { log: () => undefined, sleep: async () => undefined })).toBe(true);
+    expect(b.calls.find((c) => c.path === "/Build/repo-settings-update")!.body).toEqual({ RepoId: "rel-1", HostingProviderId: "prov-9", RegionId: "reg-9", MachineConfigId: "m-9", DeploymentType: "Auto", CustomDomain: "ludo.example", IsCustomDomainOnly: false });
+  });
+
+  it("an answer of success that did not stick is retried, then logged with the server's words", async () => {
+    const b = fakeBlocks({ deployed: true, autoSticks: false });
+    const logs: string[] = [];
+    expect(await enableAutoDeploy(b.client, rel, {}, { log: (l) => logs.push(l), sleep: async () => undefined })).toBe(false);
+    expect(b.calls.filter((c) => c.path === "/Build/repo-settings-update")).toHaveLength(3);
+    expect(logs.join("\n")).toMatch(/automatic deploys could not be switched on \(HTTP 200: Failed to update\. \(the repo still reads Manual\)\)/);
+  });
+
+  it("the smoke test waits for a starting container (growing pauses) before it decides", async () => {
+    let t = 0;
+    const answers = [503, 503, 503, 503, 503, 503, 200];
+    const waits: number[] = [];
+    const r = fakeRun();
+    const app = { registry, name: "ludo-abc123", url: "" };
+    await deployOnBlocksOs(r.run, app, r.step, { ...fast, now: () => t, sleep: async (ms) => { waits.push(ms); t += ms; }, probe: async () => answers.shift() ?? 200, client: fakeBlocks().client, exec: fakeGit().exec });
+    expect(app.url).toBe("https://ludo-xyz.dev.blocksdevelopers.com");
+    expect(waits.slice(-3)).toEqual([5_000, 10_000, 20_000]);
+  });
+
+  it("a container that never answers fails after ~5 minutes with the Release log tail, secrets masked", async () => {
+    let t = 0;
+    const events = [
+      { eventGroup: "build", eventType: "Log", message: "INFO building image\nINFO pushed image" },
+      { eventGroup: "deploy", eventType: "Failed", message: `Error: Missing required environment variable BLOCKS_CLIENT_ID\nsecret was ${CLIENT_SECRET} gho_abcdefghijklmnop1234` },
+    ];
+    const r = fakeRun();
+    const err = await deployOnBlocksOs(r.run, { registry, name: "ludo-abc123" }, r.step, { ...fast, now: () => t, sleep: async (ms) => { t += ms; }, probe: async () => 503, client: fakeBlocks({ events }).client, exec: fakeGit().exec }).catch((e: unknown) => e);
+    expect((err as JobFailure).code).toBe("blocks_os.smoke");
+    expect(t).toBeGreaterThanOrEqual(5 * 60_000);
+    expect(t).toBeLessThan(6 * 60_000);
+    const msg = (err as JobFailure).message;
+    expect(msg).toContain("HTTP 503");
+    expect(msg).toContain("[deploy/Failed] Error: Missing required environment variable BLOCKS_CLIENT_ID");
+    expect(msg).not.toContain(CLIENT_SECRET);
+    expect(msg).not.toContain("gho_abcdefghijklmnop1234");
+    expect(r.logs.join("\n")).not.toContain(CLIENT_SECRET);
+    expect(deployStateOf(r.run.p.project.BlocksOsDeployState)?.error).toBe("smoke_failed");
   });
 });
 

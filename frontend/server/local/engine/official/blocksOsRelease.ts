@@ -12,15 +12,21 @@
 //   3. Linked to the project: POST dev-os /api/Project/AddAsset {tenantGroupId, resource:{resourceId, name, link}}
 //      (tenantGroupId = the tenant id without its leading "D"); Blocks OS then makes one Release repo row per
 //      environment, dev on branch `dev` (GET /api/Build/repos-list).
+//   3b. The app's settings, before every build: the product identity (blocksOsIdentity.ts) and the Release repo's
+//      deployment domain become the image's build arguments through the repo's secret set (POST /RepoSecret/save,
+//      merged over GET /RepoSecret/value; see "the app's build arguments" below); the public ones also become the
+//      Dockerfile's ARG defaults (one commit). Secrets never reach the repository or the log.
 //   4. The code: `git push origin HEAD:refs/heads/dev` with the user's push credential (GET /api/Github/credential). The
 //      token goes to git through the environment only (a credential helper that reads it from an env variable): never
 //      in the remote URL, the command line, a file or the log.
 //   5. Deploy. First time (the Release repo has no deployment yet): GET /api/Build/settings (first provider / region /
-//      machine) -> POST /api/Build/run-build, then POST /api/Build/repo-settings-update DeploymentType=Auto, so every
-//      later push to `dev` deploys through the Release webhook. Later: the push; when the repo is not on Auto, or no
+//      machine) -> POST /api/Build/run-build, then POST /api/Build/repo-settings-update DeploymentType=Auto with the
+//      repo's whole stored settings, checked by reading the repo back (enableAutoDeploy), so every later push to
+//      `dev` deploys through the Release webhook. Later: the push; when the repo is not on Auto, or no
 //      webhook build shows up in time, POST /api/Build/manual.
 //   6. The verdict: GET /api/Build?buildId= until a terminal status (the CLI's own vocabulary), with a timeout; the URL
-//      from the repo row (customDeploymentUrl / defaultDeploymentUrl); a short smoke check of it.
+//      from the repo row (customDeploymentUrl / defaultDeploymentUrl); a smoke check of it for up to ~5 minutes with
+//      growing pauses. A failed build or smoke check carries the tail of the Release build log (secrets masked).
 // The outcome is kept on Project.BlocksOsDeployState (JSON {repoId, repoFullName, repoUrl, buildId, status, url, at,
 // error}) and as the product's dev address (OfficialApp.url -> the Release / Preview rows' Url, as today).
 import fs from "node:fs";
@@ -30,6 +36,8 @@ import { isBlocksOsProject } from "../../../blocks/blocksOs/productTenant.ts";
 import { blocksOsClientFor, blocksOsEnv } from "../../../blocks/blocksOs/runtime.ts";
 import { JobFailure, type JobRun } from "../run.ts";
 import { runCommand, type Exec } from "./attach.ts";
+import { serviceRoleIn } from "./blocksOsData.ts";
+import { ensureBlocksOsProductIdentity, type BlocksOsProductIdentity, type EnsureIdentityOptions } from "./blocksOsIdentity.ts";
 import { GIT_AUTHOR, deployOrder, parseRegistry, registryRepos } from "./hostRegistry.ts";
 
 type Row = Record<string, unknown>;
@@ -146,6 +154,9 @@ export interface ReleaseRepo {
   deploymentType: string;
   deployed: boolean;
   appUrl: string;
+  /** The default deployment address Blocks OS gave the repo when it was linked (known before the first build). */
+  defaultUrl: string;
+  customUrl: string;
 }
 const releaseRepoOf = (r: Row): ReleaseRepo => ({
   id: pick(r, ["itemId", "ItemId", "id", "repoId"]),
@@ -155,6 +166,8 @@ const releaseRepoOf = (r: Row): ReleaseRepo => ({
   deploymentType: pick(r, ["deploymentType", "DeploymentType"]),
   deployed: Boolean(pick(r, ["deployedNamespace", "DeployedNamespace", "lastDeploymentDate", "LastDeploymentDate"])),
   appUrl: pick(r, ["customDeploymentUrl", "CustomDeploymentUrl", "defaultDeploymentUrl", "DefaultDeploymentUrl"]),
+  defaultUrl: pick(r, ["defaultDeploymentUrl", "DefaultDeploymentUrl"]),
+  customUrl: pick(r, ["customDeploymentUrl", "CustomDeploymentUrl"]),
 });
 
 /** The project's Release repo for the GitHub repository on branch dev (null when not linked). */
@@ -283,18 +296,76 @@ function statusOf(json: unknown, depth = 0): string {
   return "";
 }
 
-/** The first deployment: run-build with the hosting settings, then Auto deploys for every later push. */
-export async function firstBuild(c: BlocksOsClient, repo: ReleaseRepo, log: (line: string) => void): Promise<string> {
+/** The first deployment: run-build with the hosting settings (what the portal's first-deploy dialog sends), then Auto
+ *  deploys for every later push (enableAutoDeploy, as the portal's settings dialog does afterwards). */
+export async function firstBuild(c: BlocksOsClient, repo: ReleaseRepo, log: (line: string) => void, sleep: (ms: number) => Promise<void> = async () => undefined): Promise<string> {
   const hosting = await hostingSettings(c);
   const r = await c.call("release", "POST", "/Build/run-build", { RepoId: repo.id, ...hosting });
   const id = buildIdOf(r.json);
   if (r.status < 200 || r.status >= 300 || !id) {
+    log(`blocks os release: run-build answered HTTP ${r.status}${serverMessage(r.json) ? ` (${serverMessage(r.json)})` : ""}`);
     throw new JobFailure("The first deployment of the app on your Blocks project could not be started. Start it again in a few minutes; if it fails again, ask the engine team to look into it.", "blocks_os.first_deploy");
   }
-  // the same hosting ids again: the update writes what it is given
-  const auto = await c.call("release", "POST", "/Build/repo-settings-update", { RepoId: repo.id, HostingProviderId: hosting.hostingProviderId ?? "", RegionId: hosting.regionId ?? "", MachineConfigId: hosting.machineConfigId ?? "", DeploymentType: "Auto" });
-  if (auto.status < 200 || auto.status >= 300 || rec(auto.json).isSuccess === false) log("blocks os release: automatic deploys could not be switched on; later builds deploy by hand");
+  await enableAutoDeploy(c, repo, hosting, { log, sleep });
   return id;
+}
+
+/** The server's own short message of an envelope (never carries a secret: Release puts none in its messages). */
+function serverMessage(json: unknown): string {
+  const r = rec(json);
+  return pick(r, ["message", "Message"]).replace(/\s+/g, " ").slice(0, 200);
+}
+
+/** The repo as Release stores it (GET /Build/repo-details: {data: {repo, build, totalCount}}), null when unreadable. */
+async function storedRepo(c: BlocksOsClient, repoId: string): Promise<Row | null> {
+  const r = await c.call("release", "GET", `/Build/repo-details?RepoId=${encodeURIComponent(repoId)}&branch=dev&pageNumber=1&pageSize=1`);
+  if (r.status < 200 || r.status >= 300) return null;
+  const d = rec(data(r.json));
+  const repo = rec(d.repo ?? d.Repo);
+  return Object.keys(repo).length ? repo : null;
+}
+const isAuto = (repo: Row | null): boolean => pick(repo ?? {}, ["deploymentType", "DeploymentType"]).toLowerCase() === "auto";
+const idOf = (v: unknown): string => pick(rec(v), ["id", "Id", "itemId", "ItemId"]);
+
+/** Switches the repo to automatic deploys (every push to `dev` deploys through the Release webhook) and checks that
+ *  it took. POST /Build/repo-settings-update only writes the fields it is given, but its answer says nothing reliable
+ *  (it answers isSuccess true with "Failed to update." when the write did not go through, and isSuccess false only
+ *  for "Repository not found."), so the stored repo is read first, the whole settings object is sent back (its own
+ *  hosting ids, custom domain and custom-domain-only flag, DeploymentType Auto) and the stored repo is read again.
+ *  A few tries with a pause; false (and one log line with the server's answer) when it still is not on Auto. */
+export async function enableAutoDeploy(c: BlocksOsClient, repo: ReleaseRepo, hosting: Hosting, o: { log: (line: string) => void; sleep: (ms: number) => Promise<void>; tries?: number }): Promise<boolean> {
+  const tries = o.tries ?? 3;
+  let last = "";
+  for (let i = 0; i < tries; i += 1) {
+    const current = await storedRepo(c, repo.id);
+    if (isAuto(current)) return true;
+    const ds = rec(current?.deploySettings ?? current?.DeploySettings);
+    const provider = idOf(ds.hostingProvider ?? ds.HostingProvider) || hosting.hostingProviderId || "";
+    const region = idOf(ds.region ?? ds.Region) || hosting.regionId || "";
+    const machine = idOf(ds.machineConfig ?? ds.MachineConfig) || hosting.machineConfigId || "";
+    const custom = pick(current ?? {}, ["customDeploymentUrl", "CustomDeploymentUrl"]);
+    const customOnly = current ? (current.isCustomDomainOnly ?? current.IsCustomDomainOnly) : undefined;
+    const body: Row = {
+      RepoId: repo.id,
+      HostingProviderId: provider,
+      RegionId: region,
+      MachineConfigId: machine,
+      DeploymentType: "Auto",
+      ...(custom ? { CustomDomain: custom } : {}),
+      ...(typeof customOnly === "boolean" ? { IsCustomDomainOnly: customOnly } : {}),
+    };
+    const r = await c.call("release", "POST", "/Build/repo-settings-update", body);
+    last = `HTTP ${r.status}${serverMessage(r.json) ? `: ${serverMessage(r.json)}` : ""}`;
+    if (r.status >= 200 && r.status < 300 && rec(r.json).isSuccess !== false) {
+      // the read-back decides (the answer does not); a stored repo that cannot be read keeps the answer's word
+      const after = await storedRepo(c, repo.id);
+      if (after === null || isAuto(after)) return true;
+      last += " (the repo still reads Manual)";
+    }
+    if (i < tries - 1) await o.sleep(3_000 * (i + 1));
+  }
+  o.log(`blocks os release: automatic deploys could not be switched on (${last}); later builds deploy by hand`);
+  return false;
 }
 
 /** A later deployment after the push: the webhook's build on an Auto repo (waited for a little), else a manual one. */
@@ -378,6 +449,161 @@ export async function pointAppAtBlocksOs(exec: Exec, repoPath: string, log: (lin
   return c.code === 0;
 }
 
+// ------------------------------------------------------------------ the app's build arguments (Release repo secrets)
+//
+// Blocks Release builds the image with kaniko and gives it ONE set of values per Release repo: the repo's secret set
+// (POST /RepoSecret/save {RepoId, Secrets: {KEY: value}}, a whole-set replace, keys ^[A-Za-z_][A-Za-z0-9_]*$; read
+// back with the audited GET /RepoSecret/value?repoId=, 404 / NO_SECRET_FOR_REPO when the repo has none). At every
+// build (run-build, manual, webhook) PipelineRunService.LoadRepoBuildArgsAsync reads that set and
+// PipelineRunSettings.applyBuildArgs turns each pair into `--build-arg KEY=value` next to `ci_build=<env>`. A
+// Dockerfile only receives the args it declares with ARG; there is no other runtime injection. So every value the
+// app needs (public VITE_* ones for the browser build and the server's own) is set there, before each build.
+
+/** The product's Blocks identity (blocksOsIdentity.ts ensureBlocksOsProductIdentity): its public login client and
+ *  scope, its service identity (client credentials), its session secret, the project's API base URL, the login host
+ *  and the app's address. */
+export type ProductIdentity = Pick<BlocksOsProductIdentity, "oidcClientId" | "serviceClientId" | "serviceClientSecret" | "sessionSecret" | "apiBaseUrl" | "appDomain"> & Partial<Pick<BlocksOsProductIdentity, "oidcUrl" | "oidcScope">>;
+export type ProductIdentityFn = (o: EnsureIdentityOptions) => Promise<ProductIdentity>;
+
+/** The build arguments the app template declares (templates/app/Dockerfile), public ones first. */
+export const PUBLIC_BUILD_ARGS = ["VITE_BLOCKS_API_URL", "VITE_BLOCKS_X_BLOCKS_KEY", "VITE_BLOCKS_APP_DOMAIN", "VITE_BLOCKS_OIDC_URL", "VITE_BLOCKS_OIDC_CLIENT_ID", "VITE_BLOCKS_OIDC_SCOPE", "BLOCKS_TENANT_ID", "BLOCKS_API_URL", "SECURE_COOKIES"] as const;
+export const SECRET_BUILD_ARGS = ["BLOCKS_CLIENT_ID", "BLOCKS_CLIENT_SECRET", "SESSION_SECRET", "APP_ORIGINS"] as const;
+
+/** "host" / "https://host/" -> "https://host" ("" stays ""). */
+export const asOrigin = (u: string): string => {
+  const t = u.trim().replace(/\/+$/, "");
+  return !t ? "" : /^https?:\/\//i.test(t) ? t : `https://${t}`;
+};
+
+/** The scope the app asks for: the template's "openid profile", narrowed to what the login client allows. */
+const oidcScope = (allowed?: string): string => {
+  const ok = new Set(String(allowed ?? "").split(/[\s,]+/).filter(Boolean));
+  const want = ["openid", "profile"].filter((x) => !ok.size || ok.has(x));
+  return want.length ? want.join(" ") : "openid";
+};
+
+/** Every build argument of the app on its Blocks OS project (pure). */
+export function appBuildArgs(id: ProductIdentity, o: { tenantId: string; appDomain: string; origins?: string[]; env?: Record<string, string | undefined> }): Record<string, string> {
+  const hosts = appHosts(o.env ?? blocksOsEnv());
+  const api = asOrigin(id.apiBaseUrl) || hosts.api;
+  const domain = asOrigin(o.appDomain || id.appDomain);
+  const origins = [...new Set([domain, ...(o.origins ?? []).map(asOrigin)].filter(Boolean))];
+  const out: Record<string, string> = {
+    VITE_BLOCKS_API_URL: api,
+    VITE_BLOCKS_X_BLOCKS_KEY: o.tenantId,
+    VITE_BLOCKS_APP_DOMAIN: domain,
+    VITE_BLOCKS_OIDC_URL: asOrigin(id.oidcUrl ?? "") || hosts.iam,
+    VITE_BLOCKS_OIDC_CLIENT_ID: id.oidcClientId,
+    VITE_BLOCKS_OIDC_SCOPE: oidcScope(id.oidcScope),
+    BLOCKS_TENANT_ID: o.tenantId,
+    BLOCKS_API_URL: api,
+    SECURE_COOKIES: "true",
+    BLOCKS_CLIENT_ID: id.serviceClientId,
+    BLOCKS_CLIENT_SECRET: id.serviceClientSecret,
+    SESSION_SECRET: id.sessionSecret,
+    APP_ORIGINS: origins.join(","),
+  };
+  const missing = Object.entries(out).filter(([k, v]) => !v && k !== "APP_ORIGINS").map(([k]) => k);
+  if (missing.length) throw new JobFailure(`The app's Blocks settings are incomplete (${missing.join(", ")}), so it was not deployed. Ask the engine team to look into it.`, "blocks_os.build_args");
+  return out;
+}
+
+/** The public part of the build arguments (what may be written into the repository). */
+export const publicArgsOf = (args: Record<string, string>): Record<string, string> =>
+  Object.fromEntries(PUBLIC_BUILD_ARGS.filter((k) => k in args).map((k) => [k, args[k]!]));
+
+/** The Release repo's current secret set: {} when it has none; any other failure stops (a save replaces the whole
+ *  set, so saving over a set that could not be read would wipe the keys the person added). */
+export async function readRepoSecrets(c: BlocksOsClient, repoId: string): Promise<Record<string, string>> {
+  const r = await c.call("release", "GET", `/RepoSecret/value?repoId=${encodeURIComponent(repoId)}`);
+  if (r.status === 404 || JSON.stringify(r.json ?? "").includes("NO_SECRET_FOR_REPO")) return {};
+  if (r.status < 200 || r.status >= 300 || rec(r.json).isSuccess === false) {
+    throw new JobFailure("The app's Blocks settings on its repository could not be read, so nothing was deployed. Start it again in a few minutes; if it fails again, ask the engine team to look into it.", "blocks_os.build_args");
+  }
+  const d = rec(data(r.json));
+  const set = rec(d.secrets ?? d.Secrets);
+  return Object.fromEntries(Object.entries(set).filter(([, v]) => typeof v === "string")) as Record<string, string>;
+}
+
+/** The build arguments merged over the repo's secret set (keys the person added stay) and saved when anything
+ *  changed. Logs key names and counts only, never a value. */
+export async function syncBuildArgs(c: BlocksOsClient, repoId: string, args: Record<string, string>, log: (line: string) => void): Promise<boolean> {
+  const current = await readRepoSecrets(c, repoId);
+  const changed = Object.keys(args).filter((k) => current[k] !== args[k]).sort();
+  if (!changed.length) {
+    log(`blocks os release: build settings up to date (${Object.keys(args).length} keys)`);
+    return false;
+  }
+  const r = await c.call("release", "POST", "/RepoSecret/save", { RepoId: repoId, Secrets: { ...current, ...args } });
+  if (r.status < 200 || r.status >= 300 || rec(r.json).isSuccess === false) {
+    log(`blocks os release: RepoSecret/save answered HTTP ${r.status}${serverMessage(r.json) ? ` (${serverMessage(r.json)})` : ""}`);
+    throw new JobFailure("The app's Blocks settings could not be saved on its repository, so it was not deployed. Start it again in a few minutes; if it fails again, ask the engine team to look into it.", "blocks_os.build_args");
+  }
+  log(`blocks os release: build settings saved (${changed.join(", ")})`);
+  return true;
+}
+
+/** The public defaults written into the repo's own files (pure): `ARG KEY=...` lines of a Dockerfile, `KEY=...` lines
+ *  of a dotenv file. Only keys the file already declares; never a secret (publicArgsOf). */
+export function withPublicDefaults(src: string, args: Record<string, string>, kind: "dockerfile" | "dotenv"): string {
+  let out = src;
+  for (const [k, v] of Object.entries(args)) {
+    const value = /[\s"'#$]/.test(v) ? JSON.stringify(v) : v;
+    const re = kind === "dockerfile" ? new RegExp(`^(ARG\\s+${k})(=.*)?$`, "gm") : new RegExp(`^(${k})=.*$`, "gm");
+    out = out.replace(re, (_m, head: string) => `${head}=${value}`);
+  }
+  return out;
+}
+
+/** The repo's Dockerfile ARG defaults and .env.example (plus a tracked .env.dev) set to the app's public values, so a
+ *  build without the secret set still points at the right project; committed when anything changed. */
+export async function writePublicDefaults(exec: Exec, repoPath: string, args: Record<string, string>, log: (line: string) => void): Promise<boolean> {
+  const pub = publicArgsOf(args);
+  let changed = false;
+  const files: Array<[string, "dockerfile" | "dotenv"]> = [["Dockerfile", "dockerfile"], [".env.example", "dotenv"]];
+  const devEnv = path.join(repoPath, ".env.dev");
+  if (fs.existsSync(devEnv) && (await exec("git", ["-C", repoPath, "ls-files", "--error-unmatch", ".env.dev"], { timeoutMs: 30_000 })).code === 0) files.push([".env.dev", "dotenv"]);
+  for (const [rel, kind] of files) {
+    const file = path.join(repoPath, rel);
+    if (!fs.existsSync(file)) continue;
+    const before = fs.readFileSync(file, "utf8");
+    const after = withPublicDefaults(before, pub, kind);
+    if (after !== before) {
+      fs.writeFileSync(file, after);
+      changed = true;
+    }
+  }
+  if (!changed) return false;
+  const who = { GIT_AUTHOR_NAME: GIT_AUTHOR.name, GIT_AUTHOR_EMAIL: GIT_AUTHOR.email, GIT_COMMITTER_NAME: GIT_AUTHOR.name, GIT_COMMITTER_EMAIL: GIT_AUTHOR.email };
+  await exec("git", ["-C", repoPath, "add", "-A", "--", ...files.map(([f]) => f).filter((f) => fs.existsSync(path.join(repoPath, f)))], { timeoutMs: 60_000 });
+  const c = await exec("git", ["-C", repoPath, "commit", "-m", "chore: point the app at its Blocks project"], { timeoutMs: 60_000, env: who });
+  if (c.code === 0) log("blocks os app: the repository's public Blocks settings were updated");
+  return c.code === 0;
+}
+
+/** The last lines of the build's Release log (GET /Build?buildId= -> events [{eventGroup, eventType, message}]),
+ *  with every known secret value masked; "" when there is none. For the engine team. */
+export async function buildLogTail(c: BlocksOsClient, buildId: string, secrets: string[], maxChars = 1_200): Promise<string> {
+  if (!buildId) return "";
+  let json: unknown;
+  try {
+    json = (await c.call("release", "GET", `/Build?buildId=${encodeURIComponent(buildId)}`)).json;
+  } catch {
+    return "";
+  }
+  const events = objects(json).find((r) => Array.isArray(r.events) || Array.isArray(r.Events));
+  const list = (events ? ((events.events ?? events.Events) as unknown[]) : []).map(rec);
+  const lines = list.flatMap((e) => {
+    const group = pick(e, ["eventGroup", "EventGroup"]);
+    const type = pick(e, ["eventType", "EventType"]);
+    return pick(e, ["message", "Message"]).split(/\r?\n/).map((l) => l.trimEnd()).filter(Boolean).map((l) => `${group ? `[${group}${type && type !== "Log" ? `/${type}` : ""}] ` : ""}${l.slice(0, 240)}`);
+  });
+  let tail = lines.slice(-15).join("\n");
+  for (const v of secrets.filter((x) => x && x.length >= 6)) tail = tail.split(v).join("***");
+  tail = tail.replace(/\b(gh[opsu]_[A-Za-z0-9]{10,}|github_pat_[A-Za-z0-9_]{10,})\b/g, "***");
+  return tail.length > maxChars ? tail.slice(-maxChars) : tail;
+}
+
 // ------------------------------------------------------------------ the scaffold of a new product (no Blocks CLI)
 
 /** The official engine's own `madp new-app` plan, its local steps only (copy the template with the tokens filled, git
@@ -406,6 +632,10 @@ export interface BlocksOsDeployDeps {
   probe?: (url: string) => Promise<number>;
   timeoutMs?: number;
   pollMs?: number;
+  /** The product's Blocks identity (default: blocksOsIdentity.ts ensureBlocksOsProductIdentity). */
+  identity?: ProductIdentityFn;
+  /** How long the smoke check keeps trying (default 5 minutes; a new container takes a while to start). */
+  smokeMs?: number;
 }
 
 export interface BlocksOsTarget {
@@ -460,39 +690,70 @@ export async function deployOnBlocksOs(run: JobRun, app: BlocksOsTarget, step: (
     await save({ repoId: linked.id, repoFullName: gh.fullName, repoUrl: gh.url, error: "" });
     run.log(`blocks os release: repository ${gh.fullName} linked (release repo ${linked.id})`);
 
+    // the app's Blocks settings, before every build: its address is the Release repo's deployment domain (Blocks OS
+    // gives it when the repo is linked), its identity comes from blocksOsIdentity.ts; all of it goes to the repo's
+    // secret set, which Release passes to the image build as --build-arg pairs (never into the repository)
+    await step(11, "Setting the app's Blocks settings on its repository.");
+    const appDomain = asOrigin(linked.appUrl || text(p.BlocksOsProjectDomain));
+    if (!appDomain) throw new JobFailure("Blocks Release shows no web address for the app's repository yet. Start it again in a few minutes; if it fails again, ask the engine team to look into it.", "blocks_os.no_domain");
+    const syncScript = path.join(local.path, "scripts", "data-sync.mjs");
+    const serviceRole = serviceRoleIn(fs.existsSync(syncScript) ? fs.readFileSync(syncScript, "utf8") : "") || text(blocksOsEnv().MF_BLOCKS_OS_SERVICE_ROLE) || undefined;
+    const identity = await (deps.identity ?? ensureBlocksOsProductIdentity)({ client: c, projectId: run.projectId, name: app.name, dir: path.dirname(app.registry), appDomain, ...(serviceRole ? { serviceRole } : {}), log: (l) => run.log(l) });
+    const args = appBuildArgs(identity, { tenantId: c.tenantId, appDomain, origins: [linked.defaultUrl, linked.customUrl] });
+    const secrets = [identity.serviceClientSecret, identity.sessionSecret];
+    await syncBuildArgs(c, linked.id, args, (l) => run.log(l));
+    await writePublicDefaults(exec, local.path, args, (l) => run.log(l));
+    run.check();
+
     await step(12, `Publishing the code to GitHub (${gh.fullName}, branch dev).`);
     const since = now();
-    const commit = await pushDev(exec, local.path, gh, await pushCredential(c));
+    const cred = await pushCredential(c);
+    secrets.push(cred.token);
+    const commit = await pushDev(exec, local.path, gh, cred);
     run.check();
 
     const first = !linked.deployed;
     await step(14, first ? "First deployment on your Blocks project." : "Deploying on your Blocks project.");
-    const buildId = first ? await firstBuild(c, linked, (l) => run.log(l)) : await laterBuild(c, linked, { since, commit, sleep, now });
+    const buildId = first ? await firstBuild(c, linked, (l) => run.log(l), sleep) : await laterBuild(c, linked, { since, commit, sleep, now });
+    // a repo still on Manual (an earlier run could not switch it): try again, for the next push
+    if (!first && linked.deploymentType.toLowerCase() !== "auto") await enableAutoDeploy(c, linked, {}, { log: (l) => run.log(l), sleep });
     await save({ buildId, status: "running" });
     const beat = () => run.heartbeat().catch(() => undefined);
+    const forTeam = async (): Promise<string> => {
+      const tail = await buildLogTail(c, buildId, secrets);
+      if (tail) run.log(`blocks os release: build ${buildId} log tail:\n${tail}`);
+      return tail ? ` For the engine team, the last lines of the Blocks Release log of build ${buildId}:\n${tail}` : "";
+    };
     const done = await waitBuild(c, buildId, { sleep, now, timeoutMs: deps.timeoutMs ?? 30 * 60_000, pollMs: deps.pollMs ?? 10_000, tick: async () => { run.check(); await beat(); } });
     if (done.verdict !== "succeeded") {
       await save({ status: done.status, error: done.verdict === "timeout" ? "timeout" : "build_failed" });
       throw new JobFailure(
         done.verdict === "timeout"
           ? "The deployment on your Blocks project did not finish in time. It may still be running; start it again in a few minutes."
-          : `The deployment on your Blocks project ended "${done.status || "failed"}". Start it again in a few minutes; if it fails again, ask the engine team to look into it.`,
+          : `The deployment on your Blocks project ended "${done.status || "failed"}". Start it again in a few minutes; if it fails again, ask the engine team to look into it.${await forTeam()}`,
         "blocks_os.deploy",
       );
     }
     const after = await releaseRepo(c, gh);
-    const url = (after?.appUrl || "").replace(/\/+$/, "").replace(/^(?!https?:\/\/)(.+)$/, "https://$1");
+    const url = asOrigin(after?.appUrl || "");
     if (url) {
+      // a new container takes a while to start: up to ~5 minutes, pauses growing from 5 s to 30 s
       const probe = deps.probe ?? probeUrl;
+      const ok = (n: number) => n >= 200 && n < 400;
+      const until = now() + (deps.smokeMs ?? 5 * 60_000);
       let code = 0;
-      for (let i = 0; i < 6 && !(code >= 200 && code < 400); i += 1) {
+      for (let i = 0; ; i += 1) {
         code = await probe(`${url}/health/live`);
-        if (!(code >= 200 && code < 400)) code = await probe(`${url}/`);
-        if (!(code >= 200 && code < 400)) await sleep(5_000);
+        if (!ok(code)) code = await probe(`${url}/`);
+        if (ok(code) || now() >= until) break;
+        run.check();
+        await beat();
+        await sleep(Math.min(30_000, 5_000 * 2 ** Math.min(i, 3)));
       }
-      if (!(code >= 200 && code < 400)) {
+      if (!ok(code)) {
         await save({ status: done.status, url, error: "smoke_failed" });
-        throw new JobFailure("The app is deployed on your Blocks project, but it did not answer the smoke test. Start it again in a few minutes; if it still does not answer, ask the engine team to look into it.", "blocks_os.smoke");
+        run.log(`blocks os release: ${url} answered HTTP ${code || "nothing"} to the smoke test`);
+        throw new JobFailure(`The app is deployed on your Blocks project, but it did not answer the smoke test (HTTP ${code || "no answer"} at ${url}). Start it again in a few minutes; if it still does not answer, ask the engine team to look into it.${await forTeam()}`, "blocks_os.smoke");
       }
       app.url = url;
     }

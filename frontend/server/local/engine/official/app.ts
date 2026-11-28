@@ -114,7 +114,15 @@ export function readState(dir: string): State {
 export function writeState(dir: string, s: State): void {
   fs.mkdirSync(dir, { recursive: true });
   const f = path.join(dir, "factory.json");
-  fs.writeFileSync(`${f}.tmp`, `${JSON.stringify(s, null, 2)}\n`);
+  // The product's Blocks OS identity (its sealed secrets) is kept across rewrites, and the file stays private to the engine.
+  let next: State = s;
+  if (!(s as Record<string, unknown>).blocksOsIdentity) {
+    try {
+      const prev = JSON.parse(fs.readFileSync(f, "utf8")) as Record<string, unknown>;
+      if (prev.blocksOsIdentity) next = { ...s, blocksOsIdentity: prev.blocksOsIdentity } as State;
+    } catch { /* no earlier state */ }
+  }
+  fs.writeFileSync(`${f}.tmp`, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
   fs.renameSync(`${f}.tmp`, f);
 }
 
