@@ -48,6 +48,24 @@ export interface AcceptCheck {
   why: string;
   /** The environment limit that stopped it, by name ("" when none). */
   limit: string;
+  /** A screen of the design check (official/designCheck.ts) that is below the bar or could not be rendered: which
+   *  approved screen, its PNG and the route that shows it, so a fix round gets it as a concrete task. */
+  screen?: DesignScreenCheck;
+}
+
+/** One approved screen the design check compared with the deployed app. */
+export interface DesignScreenCheck {
+  /** The screen's name in the approved design ("Vote"). */
+  name: string;
+  /** The approved PNG, by its file in the design handoff (placed at .madp/design/<file> in every repo of the work). */
+  file: string;
+  /** The route the lane's screen map gives it ("/vote"). */
+  route: string;
+  /** How close it came (0..1: overall, colour, layout) and the bar it is held to; absent when it could not render. */
+  score?: number;
+  colour?: number;
+  layout?: number;
+  bar: number;
 }
 
 /** A check that still fails as it did before the change (the engine's baseline: "history"), or that a person marked
@@ -101,8 +119,9 @@ export function acceptFailedFact(detail?: string): string {
 
 /** What happens next after a build of this kind whose checks did not pass, and who acts. It is not usable there yet
  *  (never shown as delivered): a change goes back to the development team as a fix round of the same change
- *  (src/domain/changeChecks.ts); a milestone's build gets what does not work as feedback; test data that could not be
- *  prepared is fixed first, then the checks run again (pure). */
+ *  (src/domain/changeChecks.ts); a milestone's build first gets the engine's own fix rounds (MILESTONE_FIX there), and
+ *  when those are used (or the policy has none) what does not work as feedback; test data that could not be prepared
+ *  is fixed first, then the checks run again (pure). */
 export function acceptNextStep(kind?: string, detail?: string): string {
   if (detail === "fixtures") return `It is not usable there yet: once the test data or the test accounts are fixed, ${FINISH} runs the checks again.`;
   return kind === "build.run"

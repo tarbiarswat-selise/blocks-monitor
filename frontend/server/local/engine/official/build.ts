@@ -237,6 +237,8 @@ export function commitOf(a: WorkAsk, terms: Terms = privateTerms()): { title: st
   }
   const why = from(a.goal);
   const ms = /^Milestone (\d+):\s*(.+)$/i.exec(label);
+  // a milestone's fix round (src/domain/changeChecks.ts MILESTONE_FIX) makes it work as its checks expect
+  if (ms && a.fix) return { title: `fix: ${clipTitle(`milestone ${ms[1]}: ${tidy(ms[2]) || "what its checks found"}`, 60)}`, summary: why ? `${why} Fixes what its own checks found on the development environment.` : "Fixes what its own checks found on the development environment." };
   if (ms) return { title: `feat: ${clipTitle(`build milestone ${ms[1]}: ${tidy(ms[2]) || "the next part"}`, 60)}`, summary: why };
   return { title: `feat: ${clipTitle(lowerFirst(tidy(label) || "update the product"), 60)}`, summary: why };
 }

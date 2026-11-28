@@ -63,10 +63,10 @@ import { runDesignCheck } from "../official/designCheck.ts";
 import { withDesignChecks } from "../official/designFidelity.ts";
 import { NO_CHECKS, acceptChecksOf, laneWithChecks, openAcceptTargets, runAcceptance, type AcceptOutcome } from "../official/acceptance.ts";
 import { NOTHING_DEPLOYED_CODE, afterDeployIssues, type AfterDeployDetails, type AfterDeployIssue } from "../../../../src/domain/afterDeploy";
-import { failingChecksSince, fixBlock, readFound, recordFound, reportedChecks, type FoundCheck } from "../official/failingChecks.ts";
+import { failingChecksSince, fixBlock, readFound, recordFound, reportedChecks, screenCheckName, type FoundCheck } from "../official/failingChecks.ts";
 import { revertPlan, runRevert } from "../official/revert.ts";
 import {
-  MAX_AUTO_FIX_ROUNDS, afterChecksDecision, changeCommitsOf, checksCleared, checksPolicyOf, fixRoundInput, fixRoundOf, fixTargets, latestRun, nothingLine, parseChangeChecks, redBuildsOf, revertInput, revertOf,
+  MAX_AUTO_FIX_ROUNDS, afterChecksDecision, changeCommitsOf, checksCleared, checksPolicyOf, fixRoundInput, fixRoundOf, fixTargets, latestRun, milestoneChecksPolicy, nothingLine, parseChangeChecks, redBuildsOf, revertInput, revertOf,
   serializeChangeChecks, sparedRounds, withRun, MAX_PASSED, type ChangeChecks, type CheckFile, type ChecksJob, type ChecksRunKind, type DiagnosedCheck, type FailingCheck, type FixRoundInput, type KnownMark,
 } from "../../../../src/domain/changeChecks";
 import { changeVersionAtStart, fixRoundVersion, freeVersion, takenVersions } from "../../../../src/domain/delivery";
@@ -410,6 +410,7 @@ async function officialBuildRun(run: JobRun, o: { m: Row; milestoneId: string; n
   await run.step(20, `${o.verb} ${o.name} with the official MADP engine: planning the work.`);
   // the change's own checks on dev run last, after the data tables and texts (official/acceptance.ts)
   const facts = await factRules(run);
+  const since = Date.now();
   const { work: res, accept } = await laneWithChecks(run, app, (noAccept) => runOfficialWork(run, app, {
     product: run.p.name,
     label: `Milestone ${n}: ${o.name}`,
@@ -424,15 +425,23 @@ async function officialBuildRun(run: JobRun, o: { m: Row; milestoneId: string; n
   }, { kind: "milestone", onStep: laneMoves(run, tickets, `${o.verb} ${o.name}`), noAccept }), { step: (p, l) => run.step(p, l) });
   await finishAll(run, tickets, "Deployed to dev by MADP and smoke-tested.");
   const { tables, texts, accept: checks, issues, details } = await afterDeploy(run, app, res, working, accept);
-  await run.step(96, `${o.name}: built and deployed to dev; handing ${version} to the preview.`);
-  await run.queueJob({
-    kind: "preview.deploy",
-    input: { projectId: run.projectId, milestoneId: o.milestoneId, version },
-    target: { type: "milestone", id: o.milestoneId },
-    requestKey: `job:preview.deploy:${o.milestoneId}:${version}:${run.id}`,
-  });
-  const message = `${o.name} built by MADP: ${tickets.length} of ${tickets.length} tickets done${res.commits[0] ? `, commit ${res.commits[0].slice(0, 7)}` : ""}.`;
-  return officialResult(tickets.map((t) => `Ticket:${t.id}`), withTexts(message, afterDeployNote(tables, checksNote(checks), texts), `${o.name} is on dev.`), res, version, tickets, texts, tables, { issues, details, checks });
+  // its own checks on dev (live tests, the design check): kept on the engine host for a fix round; failed, the same
+  // loop as a change's (MILESTONE_FIX in src/domain/changeChecks.ts): a fix round of this milestone while the policy's
+  // rounds last, its preview after them; else the preview now and a person decides
+  recordFoundChecks(run, app, { commits: res.commits, checks, sinceMs: since });
+  const next = checks.status === "failed" ? await milestoneAfterRed(run, o.milestoneId, checks) : null;
+  const built = `${o.name} built by MADP: ${tickets.length} of ${tickets.length} tickets done${res.commits[0] ? `, commit ${res.commits[0].slice(0, 7)}` : ""}`;
+  let message = `${built}.`;
+  let short = `${o.name} is on dev.`;
+  if (next?.action === "fix") {
+    await run.step(96, `${o.name}: built and deployed to dev; its checks found what to fix: fix round ${next.round} of ${next.of} starts.`);
+    message = `${built}; its checks on dev did not pass (${checksCount(checks)}): fixing what they found, round ${next.round} of ${next.of}.`;
+    short = `${o.name} is on dev; fixing what its checks found, round ${next.round} of ${next.of}.`;
+  } else {
+    await run.step(96, `${o.name}: built and deployed to dev; handing ${version} to the preview.`);
+    await queuePreview(run, o.milestoneId, version);
+  }
+  return officialResult(tickets.map((t) => `Ticket:${t.id}`), withTexts(message, afterDeployNote(tables, checksNote(checks), texts), short), res, version, tickets, texts, tables, { issues, details, checks });
 }
 
 /** An official build's result: the usual outputs and line, what is still open after its deploy (the job's attention),
@@ -483,6 +492,9 @@ async function buildRun(run: JobRun): Promise<KindResult> {
   if (!m) throw new Error("the milestone of this build no longer exists");
   const name = str(m.Name) || `Milestone ${num(m.Number, 1)}`;
   if (run.input.afterDeploy === true) return finishAfterDeploy(run, `milestone ${num(m.Number, 1) || 1}`, []);
+  // what its checks found after a deploy: a fix round of the same milestone (it deploys and checks from its start, so it
+  // holds the product's merge turn for its whole run, like a change's)
+  if (run.input.fixChecks === true) return inTurn(run, `The fix round of ${name}`, () => milestoneFixRound(run, { m, milestoneId, name }));
   const own = run.p.tickets().filter((t) => t.MilestoneId === milestoneId);
   if (own.length === 0) throw new Error("the milestone has no tickets");
   const rows = withOpenDeps(run, own);
@@ -521,6 +533,16 @@ async function buildRun(run: JobRun): Promise<KindResult> {
 export function previewVersion(run: JobRun, milestoneId: string, n: number): string {
   const k = run.p.tickets().filter((t) => t.MilestoneId === milestoneId && t.Source === "feedback" && t.Column === "done").length;
   return `0.${n}.${k}`;
+}
+
+/** The milestone's preview of this build (preview.deploy, on the build's host). */
+async function queuePreview(run: JobRun, milestoneId: string, version: string): Promise<void> {
+  await run.queueJob({
+    kind: "preview.deploy",
+    input: { projectId: run.projectId, milestoneId, version },
+    target: { type: "milestone", id: milestoneId },
+    requestKey: `job:preview.deploy:${milestoneId}:${version}:${run.id}`,
+  });
 }
 
 const ACTIVE = new Set(["queued", "claimed", "running"]);
@@ -1176,9 +1198,7 @@ const jobView = (j: Row): ChecksJob => ({ id: str(j.ItemId), kind: str(j.Kind), 
  */
 export async function recordChecks(run: JobRun, app: OfficialApp, crId: string, o: { kind: ChecksRunKind; round: number; auto: boolean; baseJobId: string; version: string; commits: string[]; checks: AcceptOutcome; sinceMs: number; diagnosed?: DiagnosedCheck[] }): Promise<FailingCheck[]> {
   if (o.checks.status === "none") return [];
-  const found = o.checks.status === "failed" ? foundChecks(o.checks, failingChecksSince(app, o.sinceMs)) : [];
-  // the acceptance step's own result goes with it: a fix round of this build hands it to its lane (failedChecks)
-  recordFound(run, app, { at: run.iso(), env: "dev", commits: o.commits, targets: o.checks.targets, checks: found, ...(o.checks.checks.length ? { reported: o.checks.checks } : {}) });
+  const found = recordFoundChecks(run, app, o);
   const failing = found.map(({ repo, name, reason }) => ({ repo, name, reason }));
   const cr = run.p.row("ChangeRequest", crId);
   const status = o.checks.status === "failed" ? "failed" : o.checks.status === "ok" ? "ok" : o.checks.status === "not-judged" ? "not-judged" : "not-run";
@@ -1195,6 +1215,18 @@ export async function recordChecks(run: JobRun, app: OfficialApp, crId: string, 
   });
   await run.update("ChangeRequest", crId, { Checks: serializeChangeChecks(record) });
   return failing;
+}
+
+/** What a deploy's checks found, kept on the engine host by its job (failingChecks.ts checks-found.json): the failing
+ *  checks with their output (a design-check screen with its PNG and route), the deployed commits and repos, and what
+ *  the acceptance step reported (with the design check's results), for a later fix round of exactly this build (a
+ *  change's or a milestone's). Answers the failing checks (none when they passed, could not run or could not judge). */
+export function recordFoundChecks(run: JobRun, app: OfficialApp, o: { commits: string[]; checks: AcceptOutcome; sinceMs: number }): FoundCheck[] {
+  if (o.checks.status === "none") return [];
+  const found = o.checks.status === "failed" ? foundChecks(o.checks, failingChecksSince(app, o.sinceMs)) : [];
+  // the acceptance step's own result goes with it: a fix round of this build hands it to its lane (failedChecks)
+  recordFound(run, app, { at: run.iso(), env: "dev", commits: o.commits, targets: o.checks.targets, checks: found, ...(o.checks.checks.length ? { reported: o.checks.checks } : {}) });
+  return found;
 }
 
 /** The test files an outcome's run passed, by repo and name, each once (pure). */
@@ -1216,6 +1248,8 @@ export function foundChecks(a: Pick<AcceptOutcome, "checks">, report: FoundCheck
   const own = (a.checks ?? []).filter((c) => c.verdict === "failed");
   if (!own.length) return report;
   return own.map((c) => {
+    // a design-check screen goes by its screen and route, with its PNG (a fix round's concrete task: screenTask)
+    if (c.screen) return { repo: c.repo, name: screenCheckName(c.screen), reason: c.reason, output: "", ...(c.why ? { why: c.why } : {}), screen: c.screen };
     const r = report.find((x) => x.repo === c.repo && x.name === c.file);
     return { repo: c.repo, name: c.file || (r?.name ?? "the checks"), reason: c.reason || r?.reason || "", output: r?.output ?? "", ...(c.why ? { why: c.why } : {}) };
   });
@@ -1508,6 +1542,117 @@ async function revertChange(run: JobRun, cr: Row, code: string, title: string): 
   });
   const message = `Development is back on the last build whose checks passed${version ? ` (${version})` : ""}: ${code} was taken off it; it can be built again.`;
   return officialResult(outputs, withTexts(message, afterDeployNote(tables, checksNote(checks), texts), message), official, version, tickets, texts, tables, { issues, details, checks });
+}
+
+// ------------------------------------------------------------------ a milestone's fix rounds (MILESTONE_FIX)
+//
+// src/domain/changeChecks.ts: a milestone's build (also a round on the client's feedback) whose own checks failed after
+// its deploy goes through the same loop as a change: a fix round of that milestone (build.run with { fixChecks,
+// milestoneId, afterJobId, baseJobId, round, auto }) while the project's policy allows (autoFixRounds, the same default),
+// each through the same fix lane, deploy, steps after the deploy and checks; the milestone's preview goes online once
+// its checks pass, or once the rounds are used (then a person decides on the build page). Never a revert.
+
+type MilestoneNext = { action: "fix"; round: number; of: number } | { action: "wait"; of: number };
+
+/** After a milestone's deploy whose checks failed: its next fix round when the project's policy lets the engine start
+ *  one (queued now, it runs right after this job), else a person decides. */
+export async function milestoneAfterRed(run: JobRun, milestoneId: string, checks: AcceptOutcome): Promise<MilestoneNext> {
+  const jobs = run.p.rows("EngineJob").map(jobView);
+  const me: ChecksJob = { id: run.id, kind: "build.run", status: "running", inputJson: JSON.stringify(run.input) };
+  const policy = milestoneChecksPolicy(checksPolicyOf(run.p.project.ChecksPolicy));
+  const d = afterChecksDecision(jobs, me, checks.failed, policy);
+  if (d.action !== "fix") {
+    run.log(`checks after deploy: the milestone is not usable yet; a person decides (${d.action === "wait" ? d.why : d.action})`);
+    return { action: "wait", of: policy.autoFixRounds };
+  }
+  const of = Math.max(d.next.round, policy.autoFixRounds);
+  await run.queueJob({
+    kind: "build.run",
+    input: fixRoundInput(run.projectId, { changeRequestId: "", milestoneId, afterJobId: run.id, baseJobId: d.next.baseJobId, round: d.next.round, auto: true, version: "" }),
+    target: { type: "EngineJob", id: run.id },
+    requestKey: `job:build.run:fix:${milestoneId}:${d.next.baseJobId}:${d.next.round}`,
+  });
+  run.log(`checks after deploy: the milestone is not usable yet; fix round ${d.next.round} of ${of} queued`);
+  return { action: "fix", round: d.next.round, of };
+}
+
+/**
+ * A milestone's fix round (queued by the engine after a deploy of the milestone whose checks failed): what those checks
+ * found (each failing live test with its output, each design-check screen as a task with its approved PNG and route),
+ * the deployed commits and the rule go to the official fix lane; the same gates, deploy, steps after the deploy and
+ * checks run. No ticket moves (the milestone's tickets are built; the round's notes go on them). Its checks pass: the
+ * preview goes online and the milestone is ready to try. They fail again: the next round while the policy allows,
+ * else the preview goes online and a person decides.
+ */
+async function milestoneFixRound(run: JobRun, o: { m: Row; milestoneId: string; name: string }): Promise<KindResult> {
+  run.resumeHere();
+  const f = fixRoundOf({ kind: "build.run", inputJson: JSON.stringify(run.input) })!;
+  const n = num(o.m.Number, 1) || 1;
+  const of = Math.max(f.round, milestoneChecksPolicy(checksPolicyOf(run.p.project.ChecksPolicy)).autoFixRounds);
+  const what = `${o.name} fix round ${f.round}`;
+  const version = previewVersion(run, o.milestoneId, n);
+  if (!realMode()) return { outputs: [`Milestone:${o.milestoneId}`], message: `Nothing to fix in ${o.name}: its checks run only on real builds.` };
+  await run.step(3, `Fixing what the checks of ${o.name} found (round ${f.round} of ${of}).`);
+  const app = await ensureApp(run, (p, l) => run.step(p, l));
+  // what the checks of the build (or round) it follows found: kept on the engine host for that job, else what the
+  // acceptance step kept for it (accept.json)
+  const found = readFound(app, f.afterJobId);
+  const accepted = acceptChecksOf(app, f.afterJobId);
+  const failing: FailingCheck[] = found?.checks.length
+    ? found.checks.map(({ repo, name, reason }) => ({ repo, name, reason }))
+    : accepted.filter((c) => c.verdict === "failed").map((c) => ({ repo: c.repo, name: c.file || (c.screen ? screenCheckName(c.screen) : "the checks"), reason: c.reason }));
+  if (!failing.length) {
+    // nothing to start from: the milestone goes online as it is, and a person decides
+    await queuePreview(run, o.milestoneId, version);
+    throw new JobFailure(`What the checks of ${o.name} found is not known on the engine host any more. Its preview goes online as it is; send what does not work as feedback, or run the checks again ("Finish the steps after the deploy").`, "checks.unknown");
+  }
+  const baseRows = ticketRowsOfJob(run, f.baseJobId);
+  const base = baseRows.map((r) => ticketOf(r, run.p.name));
+  const facts = await factRules(run);
+  // the commits of the base build and of the rounds before this one: never "before this milestone" for the checks'
+  // baseline (a check its own build broke is never "known")
+  const jobs = run.p.rows("EngineJob").map(jobView);
+  const changeCommits = [...new Set(redBuildsOf(jobs, f.baseJobId).filter((j) => j.id !== run.id).flatMap((j) => readFound(app, j.id)?.commits ?? []))].slice(0, 40);
+  const since = Date.now();
+  const lane = await laneWithChecks(run, app, (noAccept) => runOfficialWork(run, app, {
+    product: run.p.name,
+    label: `Milestone ${n}: ${o.name}`,
+    goal: str(o.m.Goal),
+    tickets: [],
+    built: run.p.tickets().filter((t) => t.Column === "done").slice(-40).map((r) => buildTicketOf(r, run.p)),
+    later: [],
+    facts,
+    fix: fixBlock({ round: f.round, env: "dev", found, failing, subject: "milestone" }),
+    failedChecks: reportedChecks(found, accepted, failing),
+    fixesCommits: found?.commits ?? [],
+    ...(changeCommits.length ? { changeCommits } : {}),
+    fixes: { round: f.round, tickets: baseRows.map((r) => buildTicketOf(r, run.p)) },
+  }, { kind: "milestone", onStep: laneMoves(run, [], `Fixing ${o.name} (round ${f.round})`), noAccept }), { step: (p, l) => run.step(p, l), changeCommits });
+  const official = lane.work;
+  const outputs = [`Milestone:${o.milestoneId}`, ...base.map((t) => `Ticket:${t.id}`)];
+  // the engine found nothing to change (the checks that failed are the environment's): nothing was deployed; the
+  // milestone goes online as it is and a person decides
+  if (official.fixLoop?.nothing?.length) {
+    await queuePreview(run, o.milestoneId, version);
+    run.log(`${what}: nothing to change, the failing checks are the environment's (${official.fixLoop.nothing.join("; ")}); a person decides`);
+    return { outputs, message: nothingLine(what, official.fixLoop.nothing), code: NOTHING_DEPLOYED_CODE };
+  }
+  const { tables, texts, accept: checks, issues, details } = await afterDeploy(run, app, official, base, lane.accept);
+  recordFoundChecks(run, app, { commits: official.commits, checks, sinceMs: since });
+  const red = checks.status === "failed";
+  const next = red ? await milestoneAfterRed(run, o.milestoneId, checks) : null;
+  // passed (or the rounds are used): the milestone's preview goes online now
+  if (next?.action !== "fix") await queuePreview(run, o.milestoneId, version);
+  const loop = fixLoopWords(official.fixLoop);
+  const after = loop ? ` after ${loop}` : "";
+  const [message, short] = next?.action === "fix"
+    ? [`${what} is on dev, but ${checksCount(checks)} checks still fail${after}; fixing what they found, round ${next.round} of ${next.of}.`, `${what} is on dev; fixing what its checks still found, round ${next.round} of ${next.of}.`]
+    : red
+      ? [`${what} is on dev, but ${checksCount(checks)} checks still fail${after}; the automatic fix rounds are used, so a person decides.`, `${what} is on dev; its checks still fail and the automatic fix rounds are used, so a person decides.`]
+      : checks.status === "ok"
+        ? [`${what} is on dev: its checks pass now (${checks.files} check${checks.files === 1 ? "" : "s"})${after}; its preview goes online.`, `${what} is on dev: its checks pass now; its preview goes online.`]
+        : [`${what} is on dev${after}; its preview goes online.`, `${what} is on dev; its preview goes online.`];
+  return officialResult(outputs, withTexts(message, afterDeployNote(tables, checksNote(checks), texts), short), official, version, base, texts, tables, { issues, details, checks });
 }
 
 export const WRITERS: Partial<Record<EngineJobKind, KindWriter>> = {

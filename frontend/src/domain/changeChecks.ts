@@ -509,7 +509,11 @@ export interface ChecksJob {
 }
 
 export interface FixRoundInput {
+  /** The change the round fixes ("" for a milestone's round). */
   changeRequestId: string;
+  /** A milestone's round (a build.run whose own checks failed after its deploy: the same loop, MILESTONE_FIX): the
+   *  milestone it fixes; absent for a change's round. */
+  milestoneId?: string;
   /** The build whose failing checks this round fixes (the base build, or the round before). */
   afterJobId: string;
   /** The build whose checks failed first: its rounds are counted together. */
@@ -528,14 +532,18 @@ function inputOf(json: string | null | undefined): Row {
   }
 }
 
-/** A fix round's input; null for any other job (pure). */
+/** A fix round's input (a change's, or a milestone's: a build.run with { fixChecks: true }); null for any other job
+ *  (pure). */
 export function fixRoundOf(job: Pick<ChecksJob, "kind" | "inputJson"> | null | undefined): FixRoundInput | null {
-  if (!job || job.kind !== "change.build") return null;
+  if (!job || (job.kind !== "change.build" && job.kind !== "build.run")) return null;
   const i = inputOf(job.inputJson);
   if (i.fixChecks !== true) return null;
   const afterJobId = str(i.afterJobId, 128);
+  const milestoneId = job.kind === "build.run" ? str(i.milestoneId, 128) : "";
+  if (job.kind === "build.run" && !milestoneId) return null;
   return {
-    changeRequestId: str(i.changeRequestId, 128),
+    changeRequestId: job.kind === "change.build" ? str(i.changeRequestId, 128) : "",
+    ...(milestoneId ? { milestoneId } : {}),
     afterJobId,
     baseJobId: str(i.baseJobId, 128) || afterJobId,
     round: int(i.round) || 1,
@@ -546,10 +554,11 @@ export function fixRoundOf(job: Pick<ChecksJob, "kind" | "inputJson"> | null | u
 
 export const isFixRound = (job: Pick<ChecksJob, "kind" | "inputJson"> | null | undefined): boolean => fixRoundOf(job) !== null;
 
-/** The input of a fix round (pure). */
+/** The input of a fix round: a change's (change.build), or a milestone's (build.run) when it names the milestone
+ *  (pure). */
 export function fixRoundInput(projectId: string, f: FixRoundInput): Record<string, unknown> {
   return {
-    projectId, changeRequestId: f.changeRequestId, fixChecks: true, afterJobId: f.afterJobId, baseJobId: f.baseJobId, round: f.round, auto: f.auto,
+    projectId, ...(f.milestoneId ? { milestoneId: f.milestoneId } : { changeRequestId: f.changeRequestId }), fixChecks: true, afterJobId: f.afterJobId, baseJobId: f.baseJobId, round: f.round, auto: f.auto,
     ...(f.version ? { version: f.version } : {}),
   };
 }
@@ -662,6 +671,23 @@ export function afterChecksDecision(jobs: readonly ChecksJob[], after: Pick<Chec
   if (fix.why === "rounds-used" && policy.autoRevert && !reverted) return { action: "revert", baseJobId: base };
   return { action: "wait", why: fix.why };
 }
+
+// ------------------------------------------------------------------ a milestone's build (MILESTONE_FIX)
+//
+// A milestone's build (build.run, also a round on the client's feedback) runs the same checks after its deploy: its
+// own live tests, then the deployed screens against the approved design (official/designCheck.ts). When they fail,
+// the same loop as a change's: the engine queues a fix round of that milestone (a build.run with fixChecks, the same
+// FixRoundInput, counted by its base build like a change's rounds) carrying what the checks found, up to the project's
+// policy (Project.ChecksPolicy autoFixRounds, DEFAULT_AUTO_FIX_ROUNDS), each round redeploying and checking again. The
+// milestone's preview waits for those rounds: once its checks pass it is "ready to try" as usual; once the rounds are
+// used, the preview goes online and a person decides on the build page (feedback, then "Finish the steps after the
+// deploy"). A milestone is never put back by itself (it is not accepted yet, nothing else stands on it): no revert.
+
+/** The policy for a milestone's build: the project's automatic rounds, never a revert (pure). */
+export const milestoneChecksPolicy = (p: ChecksPolicy): ChecksPolicy => ({ autoFixRounds: p.autoFixRounds, autoRevert: false });
+
+/** A milestone's fix round (build.run with fixChecks) (pure). */
+export const isMilestoneFixRound = (job: Pick<ChecksJob, "kind" | "inputJson"> | null | undefined): boolean => job?.kind === "build.run" && fixRoundOf(job) !== null;
 
 /** The rule every fix round follows (the lane's description and the page say it). */
 export const FIX_RULE = "Fix the code, or the test where the test is wrong; nothing else changes.";

@@ -67,6 +67,7 @@ import { WaitingForYouLine } from "./WaitingForYouLine";
 import { UsagePill } from "@/components/billing/UsagePill";
 import { t, useT } from "@/i18n";
 import { toBuildUsage } from "@/components/billing/types";
+import { useChecksPolicyValue } from "./checksPolicy";
 import { useJobUsage } from "@/components/billing/billingData";
 
 const ticketCode = (t: { number: number; planRef: string }) => ticketLabel(t);
@@ -160,6 +161,8 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
   const events = useProjectTicketEvents(ctx);
   const changes = useChangeRequests(ctx);
   const settled = useMemo(() => checksSettled(changes.data), [changes.data]);
+  // the automatic fix rounds after a build whose checks failed (a milestone's too): "round 1 of 2"
+  const checksPolicy = useChecksPolicyValue(projectId);
   const start = useBuildStart(ctx);
   const accept = useMilestoneAccept(ctx);
   const feedbackOp = useMilestoneFeedback(ctx);
@@ -349,6 +352,7 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
     change: changeBuild,
     unfinished: (id) => unfinishedOf("build.run", id)?.attention ?? null,
     byChanges,
+    fixRounds: checksPolicy.autoFixRounds,
   });
   const current = step.current;
   // the line about the steps after the deploy: the change the header is about, else the milestone in focus

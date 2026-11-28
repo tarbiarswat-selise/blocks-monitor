@@ -6,7 +6,7 @@
  *  and no milestone is left, the step is about that change. */
 import { isActiveEngineJob, type EngineJob } from "@/blocks/engine/types";
 import { isAfterDeployRetry, type AfterDeployAttention } from "@/domain/afterDeploy";
-import { fixRoundOf, isRevert } from "@/domain/changeChecks";
+import { DEFAULT_AUTO_FIX_ROUNDS, fixRoundOf, isRevert } from "@/domain/changeChecks";
 import { connectOf } from "@/domain/blocksConnect";
 import { unfinishedWords } from "./afterDeployUi";
 import { stoppedText } from "@/components/changes/changeStopped";
@@ -115,6 +115,9 @@ export interface BuildStepInput<M extends StepMilestone = StepMilestone> {
   /** The product works through change requests, not milestones (worksByChanges): without a change build to be about,
    *  the step says so instead of speaking of milestones it never had. */
   byChanges?: boolean;
+  /** The automatic fix rounds the project's policy allows after a build whose checks failed (Project.ChecksPolicy
+   *  autoFixRounds, the same for milestones and changes): "round 1 of 2". Defaults to DEFAULT_AUTO_FIX_ROUNDS. */
+  fixRounds?: number;
 }
 
 export interface BuildStepState<M extends StepMilestone = StepMilestone> {
@@ -152,6 +155,20 @@ export interface BuildStepState<M extends StepMilestone = StepMilestone> {
   /** The change build the status line, the primary and the chips are about (it runs, or it is the newest build and no
    *  milestone waits); null when they are about the milestones. */
   change: (StepChangeBuild & { live: boolean; line: string }) | null;
+  /** The milestone's build runs a fix round of what its checks found after its deploy (src/domain/changeChecks.ts
+   *  MILESTONE_FIX): its round and the rounds the policy allows; null otherwise. */
+  fixing: MilestoneFixing | null;
+}
+
+/** A milestone's fix round at work (queued or running). */
+export interface MilestoneFixing { round: number; of: number; queued: boolean }
+
+/** The fix round a milestone's active build runs, as the page says it ("round 1 of 2"); null for any other build
+ *  (pure). `of`: the rounds the project's policy allows (never below the round itself). */
+export function milestoneFixingOf(build: Pick<EngineJob, "kind" | "inputJson" | "status"> | null | undefined, of: number = DEFAULT_AUTO_FIX_ROUNDS): MilestoneFixing | null {
+  if (!build || build.kind !== "build.run" || !isActiveEngineJob(build as EngineJob)) return null;
+  const f = fixRoundOf(build);
+  return f ? { round: f.round, of: Math.max(f.round, of), queued: build.status === "queued" } : null;
 }
 
 /** The one sentence about the change in focus for the Overview: while it runs, the team's line ("The development team is
@@ -468,6 +485,8 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
     stopReason = failureReason(feedbackRound) ?? (feedbackRound?.status === "cancelled" ? t("build.step.feedbackRoundCancelled", "The round on your feedback was cancelled.") : null);
   }
   const grantStop = stoppedOnGrant(feedbackStopped ? feedbackRound : stoppedJob);
+  // the milestone's build is a fix round of what its checks found after its deploy (the engine started it by itself)
+  const fixing = build && (phase === "building" || phase === "queued") ? milestoneFixingOf(build, input.fixRounds) : null;
 
   // status line
   let status: string;
@@ -502,6 +521,12 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
       status = total === 1 ? t("build.step.status.oneAccepted", "The milestone is accepted") : total ? t("build.step.status.allAccepted", "All {total} milestones accepted", { total }) : t("build.step.status.nothing", "Nothing to build");
       if (unfinished) status = t("build.step.status.withUnfinished", "{status}, {unfinished}", { status, unfinished: unfinishedWords(unfinished) });
       tone = unfinished ? "attention" : "done";
+  }
+
+  if (fixing) {
+    status = ofMilestone(current, (number) => t("build.step.status.fixing", "Fixing what the checks found in milestone {number} — round {round} of {of}", { number, round: fixing.round, of: fixing.of }),
+      () => t("build.step.status.fixingNext", "Fixing what the checks found in the next milestone — round {round} of {of}", { round: fixing.round, of: fixing.of }));
+    tone = "progress";
   }
 
   // the one primary action
@@ -559,7 +584,11 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
   // the development team's line, while work runs
   let agent: BuildStepState["agent"] = null;
   const releasing = deploy && /"release"\s*:/.test(deploy.inputJson ?? "") ? deploy : null;
-  if (build) {
+  if (build && fixing) {
+    agent = fixing.queued
+      ? { text: ofMilestone(bm, (number) => t("build.step.team.queuedFixMilestone", "The development team is picking up fix round {round} of {of} of milestone {number}", { number, round: fixing.round, of: fixing.of }), () => t("build.step.team.queuedFixMilestoneNext", "The development team is picking up fix round {round} of {of} of the next milestone", { round: fixing.round, of: fixing.of })), progress: null }
+      : { text: ofMilestone(bm, (number) => t("build.step.team.fixMilestone", "The development team is fixing what the checks found in milestone {number} (round {round} of {of})", { number, round: fixing.round, of: fixing.of }), () => t("build.step.team.fixMilestoneNext", "The development team is fixing what the checks found in the next milestone (round {round} of {of})", { round: fixing.round, of: fixing.of })), progress: Number.isFinite(build.progress) ? build.progress : null };
+  } else if (build) {
     agent = build.status === "queued"
       ? { text: updating
         ? ofMilestone(bm, (number) => t("build.step.team.queuedFeedback", "The development team is picking up your feedback for milestone {number}", { number }), () => t("build.step.team.queuedFeedbackNext", "The development team is picking up your feedback for the next milestone"))
@@ -743,5 +772,6 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
   return {
     phase, current, status, tone, primary, chips: shownChips.slice(0, 6), agent, stopReason, tickets, currentTickets, accepted, built, alsoStart,
     feedback: fb, updating, feedbackStopped, previewOnly, change: about ? { ...about, live: chLive, line: changeLine(about, chLive, status) } : null,
+    fixing: about ? null : fixing,
   };
 }

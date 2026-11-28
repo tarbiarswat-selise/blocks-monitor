@@ -272,6 +272,10 @@ export function designChecks(d: DesignOutcome): AcceptCheck[] {
         ? `Screen "${s.name || s.file}" at ${s.route} looks ${pct(s.similarity?.score ?? 0)} like the approved design (bar ${pct(d.bar)}; colour ${pct(s.similarity?.colour ?? 0)}, layout ${pct(s.similarity?.layout ?? 0)}). Open .madp/design/${s.file} and rebuild the screen to match it: its layout, colours, type and components, using the design tokens.`
         : `Screen "${s.name || s.file}" at ${s.route} could not be rendered for the design check (${s.note}).`,
       why, limit: "",
+      screen: {
+        name: s.name || s.file, file: s.file, route: s.route ?? "", bar: d.bar,
+        ...(s.similarity ? { score: s.similarity.score, colour: s.similarity.colour, layout: s.similarity.layout } : {}),
+      },
     }));
 }
 

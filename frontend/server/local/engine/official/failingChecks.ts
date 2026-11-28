@@ -18,14 +18,20 @@ import path from "node:path";
 import type { JobRun } from "../run.ts";
 import type { OfficialApp } from "./app.ts";
 import { FIX_RULE, type FailingCheck } from "../../../../src/domain/changeChecks";
-import type { AcceptCheck } from "../../../../src/domain/afterDeploy";
+import type { AcceptCheck, DesignScreenCheck } from "../../../../src/domain/afterDeploy";
+import { DESIGN_DIR } from "./handoff.ts";
 
 /** A failing check with what its output said (redacted by the engine; at most OUTPUT_MAX characters). */
 export interface FoundCheck extends FailingCheck {
   output: string;
   /** Why it ran (the acceptance step's own words: "the change's own test", "calls GET /api/x"); absent: not known. */
   why?: string;
+  /** A screen of the design check below the bar: the approved PNG and the route that shows it (AcceptCheck.screen). */
+  screen?: DesignScreenCheck;
 }
+
+/** The name a design-check screen goes by among the failing checks: 'screen "Vote" at /vote' (pure). */
+export const screenCheckName = (s: Pick<DesignScreenCheck, "name" | "file" | "route">): string => `screen "${s.name || s.file}"${s.route ? ` at ${s.route}` : ""}`.slice(0, 160);
 
 const OUTPUT_MAX = 4000;
 const REASON_MAX = 160;
@@ -264,21 +270,48 @@ export function reportedChecks(found: Pick<FoundEntry, "checks" | "reported"> | 
   });
 }
 
+const pct = (v: number | undefined): string => `${Math.round((v ?? 0) * 100)}%`;
+
+/** A design-check screen as a task of its own: the approved PNG to open, the route to rebuild, how far off it is and
+ *  how it is checked again (pure). */
+export function screenTask(c: Pick<FoundCheck, "repo" | "reason"> & { screen: DesignScreenCheck }): string {
+  const s = c.screen;
+  const png = `${DESIGN_DIR}/${s.file}`;
+  const rendered = typeof s.score === "number";
+  return [
+    `### ${c.repo ? `${c.repo}: ` : ""}${screenCheckName(s)} (design check)`,
+    rendered
+      ? `What failed: the deployed screen looks ${pct(s.score)} like its approved design; the bar is ${pct(s.bar)} (colour ${pct(s.colour)}, layout ${pct(s.layout)}).`
+      : `What failed: ${c.reason}`,
+    "The task:",
+    `- Open the approved design \`${png}\` (the PNG the client approved, placed in this repo for this work) and rebuild the screen at route \`${s.route || "(its route in the screen map)"}\` to match it: its layout, colours, type and components, using the design tokens.`,
+    `- Keep its entry in the screen map (docs/design/screen-map.json): file \`${s.file}\`, route \`${s.route || "(the route that shows it)"}\`.`,
+    `- After the deploy the design check opens ${s.route ? `\`${s.route}\`` : "the route"} at the design's size and compares it with \`${png}\` again; it passes at ${pct(s.bar)} or more.`,
+  ].join("\n");
+}
+
 /** The part of a fix round's description that says what to fix: the deployed commits, every failing check with its
- *  output, and the rule (pure). */
-export function fixBlock(o: { round: number; env?: string; found: FoundEntry | null; failing: FailingCheck[] }): string {
+ *  output (a design-check screen as a concrete task with its PNG and route: screenTask), and the rule. `subject`: a
+ *  change's round or a milestone's (pure). */
+export function fixBlock(o: { round: number; env?: string; found: FoundEntry | null; failing: FailingCheck[]; subject?: "change" | "milestone" }): string {
   const env = o.env === "dev" || !o.env ? "development" : o.env;
   const checks: FoundCheck[] = o.found?.checks.length ? o.found.checks : o.failing.map((f) => ({ ...f, output: "" }));
+  const what = o.subject === "milestone" ? "milestone" : "change";
   const out: string[] = [`## Fix what the checks found (fix round ${o.round})`];
   const deployed = o.found?.targets.length
     ? o.found.targets.map((t) => `${t.key} at ${t.commit.slice(0, 12)}`).join(", ")
     : (o.found?.commits ?? []).map((c) => c.slice(0, 12)).join(", ");
-  out.push(`This change is deployed on the ${env} environment${deployed ? ` (${deployed})` : ""}. Its own live tests ran there after the deploy, and ${checks.length === 1 ? "this check" : `these ${checks.length} checks`} did not pass. Until they pass, the change is not usable there.`);
+  const design = checks.some((c) => c.screen);
+  out.push(`This ${what} is deployed on the ${env} environment${deployed ? ` (${deployed})` : ""}. Its own ${design ? "checks (live tests and the design check against the approved screens)" : "live tests"} ran there after the deploy, and ${checks.length === 1 ? "this check" : `these ${checks.length} checks`} did not pass. Until they pass, the ${what} is not usable there.`);
   for (const c of checks) {
+    if (c.screen) {
+      out.push(screenTask({ ...c, screen: c.screen }));
+      continue;
+    }
     const lines = [`### ${c.repo ? `${c.repo}: ` : ""}${c.name}`, `What failed: ${c.reason}`, ...(c.why ? [`Why it ran: ${c.why}`] : [])];
     if (c.output.trim()) lines.push(`Output (its end; secret values were removed):\n\`\`\`text\n${c.output.trim()}\n\`\`\``);
     out.push(lines.join("\n"));
   }
-  out.push(`## The rule for this fix\n- ${FIX_RULE}\n- Find the cause first: a test changes only where it checks something the change did not ask for, or checks it the wrong way; never weaken a test just to make it pass, and say in the commit why a test changed.\n- Keep every other screen, route, text, data field and behaviour exactly as it is.\n- The same checks run again on the ${env} environment after this fix is deployed.`);
+  out.push(`## The rule for this fix\n- ${FIX_RULE}\n- Find the cause first: a test changes only where it checks something the ${what} did not ask for, or checks it the wrong way; never weaken a test just to make it pass, and say in the commit why a test changed.${design ? "\n- A screen below the approved design is fixed in the screen's code and styles, never by changing the screen map or the design files." : ""}\n- Keep every other screen, route, text, data field and behaviour exactly as it is.\n- The same checks run again on the ${env} environment after this fix is deployed.`);
   return out.join("\n\n");
 }
