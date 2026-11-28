@@ -51,6 +51,9 @@ export interface ProjectRecord {
   testEnv: string;
   runInstructions: string;
   blocksProjectRef: string;
+  /** The Blocks OS (developer platform) project linked at creation; separate from blocksProjectRef (the engine's deploy target). */
+  blocksOsProjectRef?: string;
+  blocksOsProjectDomain?: string;
   /** Server-owned product tenant provisioning metadata (absent on historical/local rows). */
   blocksProjectDomain?: string;
   blocksProvisioningStatus?: string;
@@ -139,6 +142,8 @@ export function projectFromRow(r: RawRow): ProjectRecord {
     testEnv: str(r.TestEnv),
     runInstructions: str(r.RunInstructions),
     blocksProjectRef: str(r.BlocksProjectRef),
+    blocksOsProjectRef: str(r.BlocksOsProjectRef),
+    blocksOsProjectDomain: str(r.BlocksOsProjectDomain),
     blocksProjectDomain: str(r.BlocksProjectDomain),
     blocksProvisioningStatus: str(r.BlocksProvisioningStatus),
     blocksProvisioningError: str(r.BlocksProvisioningError),
@@ -225,7 +230,7 @@ export const PROJECT_FIELDS = [
   "ItemId", "WorkspaceId", "Name", "ClientName", "ClientContact", "ClientIndustry", "ClientRegion",
   "Stage", "ResumeTo", "Status", "AssigneeUserId", "BusinessHandedOverAt", "BusinessHandedOverByUserId", "CreatedByUserId", "CreatedDate", "LastUpdatedDate", "RequirementsConfirmedAt", "RequirementsConfirmedByUserId",
   "RepoMode", "RepoOwner", "RepoName", "RepoBranch", "RepoVisibility",
-  "Goal", "TargetUsers", "AppUrl", "WebsiteUrl", "LandingPageAddOn", "LandingPageSection", "TestEnv", "RunInstructions", "BlocksProjectRef", "SetupStatus", "SetupAnswers", "RepoExisting",
+  "Goal", "TargetUsers", "AppUrl", "WebsiteUrl", "LandingPageAddOn", "LandingPageSection", "TestEnv", "RunInstructions", "BlocksProjectRef", "BlocksOsProjectRef", "BlocksOsProjectDomain", "SetupStatus", "SetupAnswers", "RepoExisting",
   "BlocksProjectDomain", "BlocksProvisioningStatus", "BlocksProvisioningError",
 ] as const;
 export const ASSIGNMENT_FIELDS = ["ItemId", "ProjectId", "AssigneeUserId", "AssignedByUserId", "At"] as const;

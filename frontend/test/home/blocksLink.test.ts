@@ -26,7 +26,7 @@ describe("linkBlocksProject (the one creation hook)", () => {
   it("skips a project that already has a Blocks project", async () => {
     const fetchMock = vi.fn();
     vi.stubGlobal("fetch", fetchMock);
-    await expect(linkBlocksProject({ id: "p3", name: "Shop", blocksProjectRef: "tg9" })).resolves.toBeNull();
+    await expect(linkBlocksProject({ id: "p3", name: "Shop", blocksOsProjectRef: "tg9" })).resolves.toBeNull();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 });

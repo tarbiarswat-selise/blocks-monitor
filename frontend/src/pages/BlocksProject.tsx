@@ -30,9 +30,9 @@ export default function BlocksProject() {
   const t = useT();
   const navigate = useNavigate();
   const userId = useSession((s) => s.profile?.userId ?? "");
-  // the Factory project linked to this Blocks project (Project.BlocksProjectRef), from the normal project list
+  // the Factory project linked to this Blocks project (Project.BlocksOsProjectRef), from the normal project list
   const factoryList = useProjectList();
-  const linked = factoryList.data?.find((p) => p.blocksProjectRef?.trim() === id) ?? null;
+  const linked = factoryList.data?.find((p) => p.blocksOsProjectRef?.trim() === id) ?? null;
   const { create: createFactory, isPending: creatingFactory } = useCreateProjectOnce();
   const openRequest = useRef<string | null>(null);
   const [openFailed, setOpenFailed] = useState(false);
@@ -173,8 +173,16 @@ export default function BlocksProject() {
     if (!factoryList.isSuccess || creatingFactory) return;
     setOpenFailed(false);
     openRequest.current ??= newRequestId();
-    createFactory({ name: (project?.name || getActiveProject()?.name || "").trim() || undefined, projectType: "greenfield", blocksProjectRef: id }, openRequest.current).then(
-      (r) => { openRequest.current = null; clearActiveProject(); navigate(`/p/${r.project.id}/business`); },
+    createFactory({ name: (project?.name || getActiveProject()?.name || "").trim() || undefined, projectType: "greenfield" }, openRequest.current).then(
+      async (r) => {
+        // Link this existing Blocks OS project to the new Factory project (the server checks both belong to the person).
+        const linked = await fetch("/api/blocks-project/link", {
+          method: "POST", credentials: "include", headers: { "content-type": "application/json", accept: "application/json" },
+          body: JSON.stringify({ madpProjectId: r.project.id, tenantId: id }),
+        }).then((x) => x.ok).catch(() => false);
+        if (!linked) { setOpenFailed(true); return; }
+        openRequest.current = null; clearActiveProject(); navigate(`/p/${r.project.id}/business`);
+      },
       () => setOpenFailed(true),
     );
   };

@@ -60,8 +60,8 @@ export function ProjectCard({ project, ...act }: ProjectActions & { project: Pro
         )}
       </h3>
       {where(project) && <p className="mt-0.5 truncate text-[13px] text-ink3">{where(project)}</p>}
-      {!isDeleting && project.blocksProjectRef?.trim() && (
-        <Link to={`/project/${encodeURIComponent(project.blocksProjectRef.trim())}`}
+      {!isDeleting && project.blocksOsProjectRef?.trim() && (
+        <Link to={`/project/${encodeURIComponent(project.blocksOsProjectRef.trim())}`}
           className="relative z-10 mt-1 inline-flex w-fit items-center gap-1 text-[12px] font-medium text-ink3 hover:text-accent">
           <Boxes size={12} strokeWidth={1.75} />{t("shell.projects.blocksProject", "SELISE Blocks project")}
         </Link>

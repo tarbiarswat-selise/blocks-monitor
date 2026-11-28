@@ -59,6 +59,7 @@ export function mountBlocksRuntime(middlewares: MiddlewareStack, o: RuntimeOptio
     middlewares.use("/api/public/i18n", (req, res, next) => { void blocksHost.publicI18n(req, res, next); });
     middlewares.use(blocksHost.blocksProjectList);
     middlewares.use(blocksHost.blocksProjectCreate);
+    middlewares.use(blocksHost.blocksProjectLink);
     middlewares.use(blocksHost.blocksProjectAddAsset);
     middlewares.use(blocksHost.githubRoutes);
     middlewares.use(blocksHost.logicProxy);

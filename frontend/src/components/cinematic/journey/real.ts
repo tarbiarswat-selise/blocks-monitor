@@ -41,7 +41,7 @@ export async function createProject(ws: string, a: RealAnswers, requestId: strin
   if (data.scratchNote) putRows(ws, SCHEMA.note, [data.scratchNote]);
   if (data.briefNote) putRows(ws, SCHEMA.note, [data.briefNote]);
   const id = String(data.project.ItemId);
-  void linkBlocksProject({ id, name: String(data.project.Name ?? a.name), blocksProjectRef: data.project.BlocksProjectRef == null ? "" : String(data.project.BlocksProjectRef) });
+  void linkBlocksProject({ id, name: String(data.project.Name ?? a.name), blocksOsProjectRef: data.project.BlocksOsProjectRef == null ? "" : String(data.project.BlocksOsProjectRef) });
   return id;
 }
 

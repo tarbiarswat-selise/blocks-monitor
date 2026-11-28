@@ -1,7 +1,7 @@
 /** The link between a Factory project and its SELISE Blocks project.
  *  Every creation path (guided start, the office / cinematic start, the /new form) calls `linkBlocksProject` once the
  *  Factory project exists. The server creates the Blocks project and stores the link on the Factory project
- *  (Project.BlocksProjectRef); the browser only shows how it went. A failed Blocks creation never touches the Factory
+ *  (Project.BlocksOsProjectRef); the browser only shows how it went. A failed Blocks creation never touches the Factory
  *  project: the project page offers "Try again". */
 import { create } from "zustand";
 import { queryClient } from "@/blocks/queryClient";
@@ -46,7 +46,7 @@ export async function createBlocksProject(name: string, madpProjectId: string): 
   return { tenantGroupId: data.tenantGroupId, tenantId: data.tenantId ?? "", name: data.name ?? name, domain: data.domain };
 }
 
-/** Every cached Project row is read again, so the stored link (BlocksProjectRef) shows everywhere. */
+/** Every cached Project row is read again, so the stored link (BlocksOsProjectRef) shows everywhere. */
 function refreshProjects(): void {
   void queryClient.invalidateQueries({ predicate: (q) => (q.queryKey[0] === "ws" && q.queryKey[2] === "Project") || q.queryKey[0] === "blocks-projects" });
 }
@@ -55,8 +55,8 @@ const inFlight = new Map<string, Promise<BlocksProjectCreated | null>>();
 
 /** The one creation hook for every way a Factory project starts. Never throws and never blocks the caller: the answer
  *  is the Blocks project, or null when it already had one or the creation failed (the state says which). */
-export function linkBlocksProject(project: { id: string; name: string; blocksProjectRef?: string | null }): Promise<BlocksProjectCreated | null> {
-  if (!project.id || project.blocksProjectRef?.trim()) return Promise.resolve(null);
+export function linkBlocksProject(project: { id: string; name: string; blocksOsProjectRef?: string | null }): Promise<BlocksProjectCreated | null> {
+  if (!project.id || project.blocksOsProjectRef?.trim()) return Promise.resolve(null);
   const running = inFlight.get(project.id);
   if (running) return running;
   const current = useBlocksLinks.getState().byProject[project.id];

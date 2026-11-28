@@ -663,7 +663,7 @@ export function createBlocksHost(o: {
   const ITEM_ID = /^[A-Za-z0-9-]{1,64}$/;
   /** POST /api/blocks-project/create { name, madpProjectId?, acceptBlocksTerms }: creates a Blocks OS project as the
    *  caller (the Blocks terms are accepted only when the request says so) and, with madpProjectId, links it to that
-   *  Factory project (Project.BlocksProjectRef / BlocksProjectDomain, written here with the service identity after the
+   *  Factory project (Project.BlocksOsProjectRef / BlocksOsProjectDomain, kept apart from BlocksProjectRef, the engine's deploy target; written here with the service identity after the
    *  caller is checked to be able to read the project).
    *  Answers { ok, data: { tenantGroupId, tenantId, name, domain, linked } }. */
   const blocksProjectCreate: Handler = (req, res, next) => {
@@ -683,11 +683,11 @@ export function createBlocksHost(o: {
       if (madpProjectId !== null && !ITEM_ID.test(madpProjectId)) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
       if (madpProjectId) {
         if (!svcRaw) return send(res, 503, { ok: false, error: { code: "service_not_configured" } });
-        const row = await svcRaw.get("Project", madpProjectId, ["ItemId", "WorkspaceId", "ReaderIds", "BlocksProjectRef"]).catch(() => undefined);
+        const row = await svcRaw.get("Project", madpProjectId, ["ItemId", "WorkspaceId", "ReaderIds", "BlocksOsProjectRef"]).catch(() => undefined);
         if (row === undefined) return send(res, 503, { ok: false, error: { code: "unavailable" } });
         const readers = Array.isArray(row?.ReaderIds) ? row!.ReaderIds as unknown[] : [];
         if (!row || (!readers.includes(caller.context.userId) && !caller.context.roles.includes("mf-super-admin"))) return send(res, 404, { ok: false, error: { code: "not_found" } });
-        if (text(row.BlocksProjectRef)) return send(res, 409, { ok: false, error: { code: "already_linked" } });
+        if (text(row.BlocksOsProjectRef)) return send(res, 409, { ok: false, error: { code: "already_linked" } });
       }
       const slug = name.toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 40) || "app";
       const devDomain = `https://dev-${slug}.seliseblocks.com`;
@@ -710,11 +710,50 @@ export function createBlocksHost(o: {
       let linked = false;
       if (madpProjectId && svcRaw) {
         try {
-          await svcRaw.update("Project", madpProjectId, { BlocksProjectRef: tenantId, BlocksProjectDomain: domain, UpdatedByUserId: caller.context.userId });
+          await svcRaw.update("Project", madpProjectId, { BlocksOsProjectRef: tenantId, BlocksOsProjectDomain: domain, UpdatedByUserId: caller.context.userId });
           linked = true;
         } catch { console.warn("[blocks-project/create] project link not saved"); }
       }
       return send(res, 200, { ok: true, data: { tenantGroupId, tenantId, name, domain, linked } });
+    })().catch(() => send(res, 503, { ok: false, error: { code: "unavailable" } }));
+  };
+  /** POST /api/blocks-project/link { madpProjectId, tenantId }: links an EXISTING Blocks OS project the caller can see to a
+   *  Factory project the caller can read (Project.BlocksOsProjectRef / BlocksOsProjectDomain). Answers { ok, data: { linked } }. */
+  const blocksProjectLink: Handler = (req, res, next) => {
+    if ((req.url ?? "").split("?")[0] !== "/api/blocks-project/link" || req.method !== "POST") return next();
+    void (async () => {
+      if (!writeOk(req)) return send(res, 403, { ok: false, error: { code: "forbidden" } });
+      const caller = await blocksOsCaller(req, res);
+      if (!caller) return;
+      if (!svcRaw) return send(res, 503, { ok: false, error: { code: "service_not_configured" } });
+      const parsed = await jsonBody(req);
+      if (!parsed.ok) return send(res, parsed.status, { ok: false, error: { code: "invalid_input" } });
+      const b = parsed.value;
+      if (!isRecord(b) || !Object.keys(b).every((k) => ["madpProjectId", "tenantId"].includes(k))) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
+      const madpProjectId = text(b.madpProjectId);
+      const tenantId = text(b.tenantId).trim();
+      if (!ITEM_ID.test(madpProjectId) || !/^[A-Za-z0-9-]{8,64}$/.test(tenantId)) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
+      const row = await svcRaw.get("Project", madpProjectId, ["ItemId", "ReaderIds", "BlocksOsProjectRef"]).catch(() => undefined);
+      if (row === undefined) return send(res, 503, { ok: false, error: { code: "unavailable" } });
+      const readers = Array.isArray(row?.ReaderIds) ? row!.ReaderIds as unknown[] : [];
+      if (!row || (!readers.includes(caller.context.userId) && !caller.context.roles.includes("mf-super-admin"))) return send(res, 404, { ok: false, error: { code: "not_found" } });
+      const current = text(row.BlocksOsProjectRef);
+      if (current && current !== tenantId) return send(res, 409, { ok: false, error: { code: "already_linked" } });
+      // The Blocks project must be one the caller can see on Blocks OS (their own list, read with their own token).
+      let domain = "";
+      try {
+        const upstream = await fetch(`${blocksOsUrl}/api/Project/Gets?page=0&pageSize=100&tenantGroupId=`, { method: "GET", headers: blocksOsHeaders(caller), signal: AbortSignal.timeout(15_000) });
+        if (!upstream.ok) return send(res, upstream.status >= 500 ? 502 : upstream.status, { ok: false, error: { code: "blocks_os_refused" } });
+        const body = await upstream.json().catch(() => null) as unknown;
+        const list = isRecord(body) && Array.isArray(body.data) ? body.data : isRecord(body) && isRecord(body.data) && Array.isArray(body.data.items) ? body.data.items : Array.isArray(body) ? body : [];
+        const norm = (v: unknown) => text(v).replace(/-/g, "").toLowerCase();
+        const want = norm(tenantId).replace(/^[dsp]/, "");
+        const hit = (list as unknown[]).find((p) => isRecord(p) && [p.tenantId, p.TenantId, p.tenantGroupId, p.TenantGroupId, p.itemId, p.ItemId].some((v) => norm(v).replace(/^[dsp]/, "") === want));
+        if (!hit) return send(res, 404, { ok: false, error: { code: "blocks_project_not_found" } });
+        domain = isRecord(hit) ? text(hit.domain) || text(hit.Domain) : "";
+      } catch { return send(res, 503, { ok: false, error: { code: "blocks_os_unavailable" } }); }
+      if (!current) await svcRaw.update("Project", madpProjectId, { BlocksOsProjectRef: tenantId, BlocksOsProjectDomain: domain, UpdatedByUserId: caller.context.userId });
+      return send(res, 200, { ok: true, data: { linked: true } });
     })().catch(() => send(res, 503, { ok: false, error: { code: "unavailable" } }));
   };
   /** POST /api/blocks-project/add-asset { tenantGroupId, resource: { resourceId, name, link } }: connects a GitHub repo
@@ -901,7 +940,7 @@ export function createBlocksHost(o: {
     })().catch(() => send(res, 503, { ok: false, error: { code: "unavailable" } }));
   };
   return {
-    auth, bearerAuth, iamOidc, fn, dataAndBridge, githubRoutes, logicProxy, blocksProjectList, blocksProjectCreate, blocksProjectAddAsset, readAsCaller, readings, callProjectOp, publicPlans, publicI18n,
+    auth, bearerAuth, iamOidc, fn, dataAndBridge, githubRoutes, logicProxy, blocksProjectList, blocksProjectCreate, blocksProjectLink, blocksProjectAddAsset, readAsCaller, readings, callProjectOp, publicPlans, publicI18n,
     /** Starts the background work (the project purge worker); a host made only to answer requests never starts it. */
     startBackground() { purge?.start(); },
     stopBackground() { purge?.stop(); },

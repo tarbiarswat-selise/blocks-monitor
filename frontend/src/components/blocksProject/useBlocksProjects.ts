@@ -1,5 +1,5 @@
 /** The signed-in person's SELISE Blocks projects (GET /api/blocks-project/list), newest first, each with the Factory
- *  project linked to it (Project.BlocksProjectRef) from the normal project list. Read for every signed-in person (the session cookie signs the call). */
+ *  project linked to it (Project.BlocksOsProjectRef) from the normal project list. Read for every signed-in person (the session cookie signs the call). */
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { useSession } from "@/blocks/session";
@@ -72,7 +72,7 @@ export function useFactoryByBlocksRef(): Map<string, ProjectRecord> {
   return useMemo(() => {
     const m = new Map<string, ProjectRecord>();
     for (const p of list ?? []) {
-      const ref = p.blocksProjectRef?.trim();
+      const ref = p.blocksOsProjectRef?.trim();
       if (ref && !m.has(ref)) m.set(ref, p);
     }
     return m;

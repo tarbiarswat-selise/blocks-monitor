@@ -15,7 +15,7 @@ export function BlocksLinkNotice({ projectId }: { projectId: string }) {
   const project = useProject(projectId).data ?? null;
   const state = useBlocksLinks((s) => s.byProject[projectId]);
   if (!project) return null;
-  const ref = project.blocksProjectRef?.trim() || (state?.status === "linked" ? state.project.tenantGroupId : "");
+  const ref = project.blocksOsProjectRef?.trim() || (state?.status === "linked" ? state.project.tenantGroupId : "");
 
   if (ref) {
     return (
