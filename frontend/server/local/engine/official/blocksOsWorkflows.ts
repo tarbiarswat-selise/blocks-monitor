@@ -12,6 +12,13 @@ function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 60_000 }).trim();
 }
 
+/** Commits as the author of the commit being replaced (the engine host has no git identity of its own). */
+function commitAs(repo: string, author: { name: string; email: string }, messages: string[]): void {
+  const args = ["-c", `user.name=${author.name || "MADP engine"}`, "-c", `user.email=${author.email || "engine@madp.invalid"}`, "commit", "--quiet", "--no-verify"];
+  for (const m of messages.filter(Boolean)) args.push("-m", m);
+  git(repo, args);
+}
+
 /** The git working copies of a product folder (the folder itself and its children, two levels deep). */
 export function productRepos(dir: string): string[] {
   const out: string[] = [];
@@ -44,17 +51,19 @@ export function keepWorkflowsOutOfPushes(repo: string, branch = "dev"): string[]
   const unpushed = hasUpstream ? git(repo, ["rev-list", `${upstream}..HEAD`, "--", WORKFLOWS]) : "";
   if (unpushed) {
     const messages = git(repo, ["log", "--format=%s", `${upstream}..HEAD`]).split("\n").filter(Boolean).reverse();
+    const author = { name: git(repo, ["log", "-1", "--format=%an"]), email: git(repo, ["log", "-1", "--format=%ae"]) };
     git(repo, ["reset", "--soft", upstream]);
     git(repo, ["rm", "-r", "--cached", "--quiet", "--ignore-unmatch", WORKFLOWS]);
     const staged = git(repo, ["diff", "--cached", "--name-only"]);
     if (staged) {
       const subject = messages.length === 1 ? messages[0]! : `${messages[0] ?? "Build"} (+${Math.max(0, messages.length - 1)} more)`;
-      git(repo, ["commit", "--quiet", "--no-verify", "-m", subject, "-m", messages.slice(1).join("\n"), "-m", "CI runs on Blocks Release; workflow files are kept out of the repository."]);
+      commitAs(repo, author, [subject, messages.slice(1).join("\n"), "CI runs on Blocks Release; workflow files are kept out of the repository."]);
     }
     done.push(`unpushed commits folded without ${WORKFLOWS}`);
   } else if (git(repo, ["ls-files", WORKFLOWS])) {
+    const author = { name: git(repo, ["log", "-1", "--format=%an"]), email: git(repo, ["log", "-1", "--format=%ae"]) };
     git(repo, ["rm", "-r", "--cached", "--quiet", WORKFLOWS]);
-    git(repo, ["commit", "--quiet", "--no-verify", "-m", "chore: CI runs on Blocks Release", "-m", "Workflow files are kept out of the repository (the Blocks GitHub connection cannot push them)."]);
+    commitAs(repo, author, ["chore: CI runs on Blocks Release", "Workflow files are kept out of the repository (the Blocks GitHub connection cannot push them)."]);
     done.push(`${WORKFLOWS} untracked`);
   }
   return done;
