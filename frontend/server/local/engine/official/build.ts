@@ -10,6 +10,7 @@ import { JobFailure, type JobRun } from "../run.ts";
 import type { OfficialApp } from "./app.ts";
 import { ensureBlocksSession, storeOf, tenantOf } from "./blocksLogin.ts";
 import { blocksOsLaneEnv, deployOnBlocksOs, projectClient, usesBlocksOs } from "./blocksOsRelease.ts";
+import { keepWorkflowsOutOfPushes, productRepos } from "./blocksOsWorkflows.ts";
 import { handoffBlock, placeHandoff, removeHandoff, type Handoff } from "./handoff.ts";
 import { parseRegistry } from "./hostRegistry.ts";
 import { laneFailure, needsAttention, officialHome, runLane, type LaneResult, type LaneStep } from "./madp.ts";
@@ -592,6 +593,12 @@ export async function runOfficialWork(run: JobRun, app: OfficialApp, ask: WorkAs
   // the Factory deploys it through Blocks Release right after (blocksOsRelease.ts)
   const onBlocksOs = usesBlocksOs(run.p?.project ?? {});
   const laneEnv = onBlocksOs ? await blocksOsLaneEnv(await projectClient(run)) : undefined;
+  if (onBlocksOs) {
+    for (const repo of productRepos(app.dir)) {
+      try { for (const line of keepWorkflowsOutOfPushes(repo)) run.log(`blocks os: ${path.basename(repo)}: ${line}`); }
+      catch (e) { run.log(`blocks os: ${path.basename(repo)}: workflow files could not be kept out (${e instanceof Error ? e.message.split("\n")[0]!.slice(0, 160) : "error"})`); }
+    }
+  }
   const commit = [...laneArgs(ask, { ...o, recordFile, liveChecks: can.liveCheck, checksFile, fixRound: can.fixRound, changeCommit: can.changeCommit }), ...isolated, ...(onBlocksOs ? ["--no-deploy"] : [])];
   // the lane asks for its turn with its step line; the steps are handed on in order, so nothing after it runs before
   const onStep = stream
