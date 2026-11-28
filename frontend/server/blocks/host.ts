@@ -939,7 +939,7 @@ export function createBlocksHost(o: {
     iamUrl.searchParams.set("redirectUri", redirectUri);
     if (flow) iamUrl.searchParams.set("flow", flow);
     try {
-      const upstream = await fetch(iamUrl.toString(), { method: "GET", headers: { accept: "application/json", "x-blocks-key": iamXBlocksKey }, signal: AbortSignal.timeout(12_000) });
+      const upstream = await fetch(iamUrl.toString(), { method: "GET", headers: { accept: "application/json", "x-blocks-key": iamXBlocksKey }, signal: AbortSignal.timeout(25_000) });
       if (!upstream.ok) return { ok: false, status: upstream.status >= 500 ? 502 : upstream.status, code: "iam_refused" };
       const body = await upstream.json().catch(() => null) as { redirect_uri?: unknown } | null;
       const target = text(body?.redirect_uri);
