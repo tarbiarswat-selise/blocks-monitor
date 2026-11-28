@@ -30,6 +30,20 @@ import type { AiImage } from "../../ai/claude.ts";
 
 export const REVIEW_BAR = 8;
 export const MAX_POLISH_ROUNDS = 2;
+/** Owner 28.11 (Ludo Star: 10 of 18 screens at the bar after 2 rounds): while more than EXTRA_ROUNDS_SHARE of the
+ *  screens are still below the bar and the last round helped (fewer screens below than before it), the designer
+ *  polishes again, up to EXTENDED_POLISH_ROUNDS rounds in all. */
+export const EXTENDED_POLISH_ROUNDS = 4;
+export const EXTRA_ROUNDS_SHARE = 0.25;
+
+/** Whether one more polish round follows: always within `max`; beyond it, up to `extended`, only while many screens are
+ *  still below the bar and the last round lowered their number (pure). */
+export function polishAgain(o: { round: number; max: number; extended?: number; below: number; total: number; belowBefore: number | null }): boolean {
+  if (o.round <= o.max) return true;
+  const extended = Math.max(o.max, o.extended ?? EXTENDED_POLISH_ROUNDS);
+  if (o.round > extended || !o.total) return false;
+  return o.below / o.total > EXTRA_ROUNDS_SHARE && o.belowBefore !== null && o.below < o.belowBefore;
+}
 export const REVIEW_STATE_FILE = "design-review.json";
 export const REVIEW_RUBRIC_FILE = "review-rubric.md";
 const SECTION_START = "<!-- design-review -->";
@@ -52,7 +66,7 @@ export const REVIEW_CRITERIA = [
   { id: "content", label: "Content", name: "Content realism",
     check: "Domain-correct fictional content in the brief's language and regional formats: names, amounts, dates and statuses that tell a believable story, with a long name and varied states where they matter, never padded with extra rows or explanations. Never lorem ipsum, the words demo, mock, sample, test or placeholder, raw error text, or AI or magic wording and sparkle icons." },
   { id: "craft", label: "Finish", name: "Craft and alignment",
-    check: "Spacing on the 8 px grid, consistent padding, aligned edges and baselines, icons centred in their containers, buttons on one baseline, touch targets at least 44 px. Nothing clipped, overlapping or wrapping awkwardly." },
+    check: "Spacing on the 8 px grid, consistent padding, aligned edges and baselines, icons centred in their containers, buttons on one baseline, touch targets at least 44 px. Nothing clipped, overlapping or wrapping awkwardly. Every control is designed, never default-looking: inputs, selects, checkboxes and buttons share one height scale, radius, border weight and focus ring from the tokens, with labels placed consistently; fails with browser-default or template-looking form controls, a generic coloured header bar or plain white cards that no token or style direction asked for." },
   { id: "accessibility", label: "Access", name: "Accessibility",
     check: "WCAG AA contrast (4.5:1 for body text, 3:1 for large text, input outlines and icons that carry meaning), body text at least 14 px on desktop and 16 px on phone, colour never the only signal (an icon or a word with it), visible focus where a focused state is shown." },
 ] as const;
@@ -242,7 +256,7 @@ export function reviewRubric(src: RubricSource, bar = REVIEW_BAR): string {
 
 /** The quality bar the designer reads before drawing and while polishing: the same gate, scale and criteria. */
 export function designQualityBar(bar = REVIEW_BAR): string {
-  return `Quality bar: before anyone sees the design, a demanding design director reviews every exported screen. ${passRule(bar)} ${REVIEW_SCALE[0]} A congested screen (many tinted boxes, many hues, bold text everywhere, small cramped labels, cards inside cards) scores 3-4. The criteria, each 1-10 with ${bar} or more on each: ${REVIEW_CRITERIA.map((c) => `${c.name} (${c.check})`).join(" ")} Counted on every screen: at most 1 support hue besides the neutral canvas and the primary accent (the brief's brand colour when it names one), no box inside a box, no truncated text. Design for restraint with intent: fewer, larger, calmer elements; whitespace is part of the design; every element earns its place.`;
+  return `Quality bar: before anyone sees the design, a demanding design director reviews every exported screen. ${passRule(bar)} ${REVIEW_SCALE[0]} A congested screen (many tinted boxes, many hues, bold text everywhere, small cramped labels, cards inside cards) scores 3-4. The criteria, each 1-10 with ${bar} or more on each: ${REVIEW_CRITERIA.map((c) => `${c.name} (${c.check})`).join(" ")} Counted on every screen: at most 1 support hue besides the neutral canvas and the primary accent (the brief's brand colour when it names one), no box inside a box, no truncated text. Design for restraint with intent: fewer, larger, calmer elements; whitespace is part of the design; every element earns its place. Professional, modern and smooth, never template-like: a refined type scale (at least three clearly different steps), generous and consistent spacing, one component vocabulary used everywhere, real domain content, and designed form controls (the tokens' heights, radii, borders and focus ring), so development can build each screen exactly from design-tokens.json and the PNGs.`;
 }
 
 /** The reviewer's system prompt: the role, how to answer, the rubric and the brief. */
@@ -682,6 +696,7 @@ export async function runDesignReview(loop: ReviewLoop): Promise<ReviewState> {
   const polishedSince = new Set<string>();
   let toScore: ReviewScreen[] = [...loop.screens];
   let outcome: ReviewOutcomeKind = "passed";
+  let belowBefore: number | null = null;
   for (let round = 1; ; round++) {
     if (toScore.length) {
       const file = `review-${round}.json`;
@@ -708,7 +723,9 @@ export async function runDesignReview(loop: ReviewLoop): Promise<ReviewState> {
     }
     const failing = loop.screens.map((s) => latest.get(s.file)?.review).filter((r): r is ScreenReview => !!r && belowBar(r, bar));
     if (!failing.length) { outcome = "passed"; break; }
-    if (round > max) { outcome = "belowBar"; break; }
+    if (!polishAgain({ round, max, below: failing.length, total: loop.screens.length, belowBefore })) { outcome = "belowBar"; break; }
+    if (round > max) state.maxPolishRounds = round;
+    belowBefore = failing.length;
     const file = `polish-${round}.json`;
     let record = readJson(path.join(loop.dir, file)) as PolishRecord | null;
     if (!record || record.round !== round || !Array.isArray(record.changed)) {

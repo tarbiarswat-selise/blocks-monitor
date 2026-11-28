@@ -59,6 +59,8 @@ import { stepFamily, type LaneStep } from "../official/madp.ts";
 import { syncTexts, withTexts, type TextsOutcome } from "../official/uilm.ts";
 import { afterDeployNote, syncDataTables, type DataOutcome } from "../official/dataTables.ts";
 import { runAfterDeploy, type AfterDeployResult } from "../official/afterDeploy.ts";
+import { runDesignCheck } from "../official/designCheck.ts";
+import { withDesignChecks } from "../official/designFidelity.ts";
 import { NO_CHECKS, acceptChecksOf, laneWithChecks, openAcceptTargets, runAcceptance, type AcceptOutcome } from "../official/acceptance.ts";
 import { NOTHING_DEPLOYED_CODE, afterDeployIssues, type AfterDeployDetails, type AfterDeployIssue } from "../../../../src/domain/afterDeploy";
 import { failingChecksSince, fixBlock, readFound, recordFound, reportedChecks, type FoundCheck } from "../official/failingChecks.ts";
@@ -324,8 +326,9 @@ async function afterDeploy(run: JobRun, app: OfficialApp, res: { commits: string
     data: () => syncDataTables(run, app, res, { step: (p, l) => run.step(p, l), pct: 95 }),
     // a product with a localization section shows its texts from Blocks: the changed modules go there now
     texts: () => syncTexts(run, app, res, { step: (p, l) => run.step(p, l), pct: 95 }),
-    // last: the change's own checks on dev (they may need the new tables and texts)
-    ...(accept ? { accept } : {}),
+    // last: the change's own checks on dev (they may need the new tables and texts), then the deployed screens against
+    // the approved design (official/designCheck.ts): a screen below the bar is a failed check, so a fix round takes it
+    accept: async () => withDesignChecks(accept ? await accept() : NO_CHECKS, await runDesignCheck(run, app)),
     log: (line) => run.log(line),
     note: (t, key) => noteAfterDeploy(run, working, t, key),
   });

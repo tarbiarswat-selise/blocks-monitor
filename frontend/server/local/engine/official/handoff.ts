@@ -25,6 +25,7 @@ import { parseChangeAnalysis } from "../../../../src/domain/changeAnalysis";
 import { automaticDesignDirection, designSource, rawDesignRequirements } from "../../../../src/domain/figmaMake";
 import { designSourceCurrent, designSourcesOf, parseProductPrototype } from "../../../../src/domain/factoryDesign";
 import { parseDesignTokens } from "../../../../src/domain/designTokens.ts";
+import { fidelityRules, tokensCss, tokensFromDesignMaster } from "./designFidelity.ts";
 import { ATTACHMENT_OWNERS, attachmentRows, attachmentsOf, type AttachedFile } from "../ai/attachments.ts";
 import type { BuildTicket } from "../build/prompt.ts";
 import { excludeFromCommits, git } from "../build/workspace.ts";
@@ -132,9 +133,15 @@ export async function approvedDesign(run: JobRun): Promise<DesignHandoff | null>
       files["screens.json"] = JSON.stringify(manifest, null, 2);
       files["design-master.md"] = master;
       files["ux-plan.md"] = plan;
-      const tokens = parseDesignTokens(artifact.tokens);
-      if (artifact.tokens && !tokens) run.log("design tokens: invalid optional metadata ignored");
-      if (tokens) files["design-tokens.json"] = JSON.stringify(tokens, null, 2);
+      // the designer's tokens, else the ones design-master.md states (a design drawn before the designer wrote them)
+      const given = parseDesignTokens(artifact.tokens);
+      if (artifact.tokens && !given) run.log("design tokens: invalid optional metadata ignored");
+      const tokens = given ?? parseDesignTokens(tokensFromDesignMaster(master));
+      if (!given && tokens) run.log("design tokens: taken from design-master.md");
+      if (tokens) {
+        files["design-tokens.json"] = JSON.stringify(tokens, null, 2);
+        files["design-tokens.css"] = tokensCss(tokens);
+      }
       files["handoff.json"] = JSON.stringify({
         provider: proto.provider, projectId: run.projectId, projectUrl: proto.projectUrl,
         revision: proto.revision, source: proto.source, jobId: proto.jobId,
@@ -445,13 +452,14 @@ export function designBlock(d: DesignHandoff): string {
       `- ${of("screens.json")}: the frame manifest. The exported screens:`,
       ...d.screens.map((s) => `  - ${of(s.file)}: ${s.name} (Figma frame ${s.nodeId}${s.requirementKeys.length ? `; requirements ${s.requirementKeys.join(", ")}` : ""})`),
     );
-    if (d.tokens) out.push(`- ${of("design-tokens.json")}: validated design tokens. Use its semantic colors, fontFamily, fontSize, spacing and borderRadius in the app's theme; map them deliberately onto the existing theme, never replace it wholesale.`);
+    if (d.tokens) out.push(`- ${of("design-tokens.json")} and ${of("design-tokens.css")}: the approved design tokens (colours, font family, type scale, spacing, radii and shadows), as data and as CSS custom properties.`);
     out.push(
       "",
       "How to use it:",
       "- Planning: give every step that writes a screen the screen files and frame IDs it implements, and tell it to open them.",
       "- Developing: before coding a screen, read handoff.json, design-master.md, ux-plan.md and screens.json, and open the PNG of every screen you implement with the Read tool. Match its layout, typography, spacing, components, responsive behaviour and states. Report the revision and the frame IDs you implemented in your final lines.",
       "- If a Figma MCP is available it is read-only: inspect only the recorded file and frame IDs, never edit Figma, and report drift from the approved exports instead of adopting it.",
+      ...fidelityRules({ tokens: d.tokens, screens: d.screens.length }),
     );
   } else {
     out.push(
