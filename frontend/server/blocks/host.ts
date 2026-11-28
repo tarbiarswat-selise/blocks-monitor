@@ -622,7 +622,10 @@ export function createBlocksHost(o: {
       const byAddress = limit.address(req.socket.remoteAddress ?? "");
       if (!byAddress.ok) return tooMany(res, byAddress);
       const r = await resolveCaller(req, res);
-      if (r.state !== "ok") return send(res, r.state === "unavailable" ? 503 : 401, { ok: false });
+      if (r.state !== "ok") {
+        console.warn(`[data] ${r.state === "unavailable" ? 503 : 401} on ${isData ? "/api/data" : "/api/blocks"}: session ${r.state}`);
+        return send(res, r.state === "unavailable" ? 503 : 401, { ok: false });
+      }
       const bySession = limit.session(r.caller.sid ?? `user:${r.caller.context.userId}`);
       if (!bySession.ok) return tooMany(res, bySession);
       // A Blocks project's own tenant (x-blocks-project-tenant): read with the caller's own token, Blocks enforces.
@@ -654,7 +657,11 @@ export function createBlocksHost(o: {
       if (target.origin !== new URL(env.apiUrl).origin || !/^\/(data|notifier|localization)\/v4\//.test(target.pathname)) return send(res, 403, { ok: false });
       const sdk = createBlocksClient({ apiUrl: env.apiUrl, xBlocksKey: projectTenant ?? env.tenant, accessToken: r.caller.token, fetch: fetchWithTimeout(DATA_CALL_TIMEOUT_MS) });
       return send(res, 200, await sdk.http.request(path, { method, ...(body === undefined ? {} : { body }) }));
-    })().catch((error: unknown) => send(res, error instanceof BlocksApiError && error.status === 401 ? 401 : 503, { ok: false, error: { code: "unavailable" } }));
+    })().catch((error: unknown) => {
+      const status = error instanceof BlocksApiError && error.status === 401 ? 401 : 503;
+      console.warn(`[data] ${status} on ${isData ? "/api/data" : "/api/blocks"}: Blocks answered ${error instanceof BlocksApiError ? `http_${error.status}` : "no answer"}`);
+      send(res, status, { ok: false, error: { code: "unavailable" } });
+    });
   };
 
   /** Blocks Logic service (GitHub auth, repos, build/deploy) and Blocks OS (projects). */
