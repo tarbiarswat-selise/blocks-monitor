@@ -11,6 +11,7 @@ import type { OfficialApp } from "./app.ts";
 import { ensureBlocksSession, storeOf, tenantOf } from "./blocksLogin.ts";
 import { blocksOsLaneEnv, deployOnBlocksOs, projectClient, usesBlocksOs } from "./blocksOsRelease.ts";
 import { keepWorkflowsOutOfPushes, productRepos } from "./blocksOsWorkflows.ts";
+import { accessModeOf, PUBLIC_RULE, type AccessMode } from "./productAccess.ts";
 import { handoffBlock, placeHandoff, removeHandoff, type Handoff } from "./handoff.ts";
 import { parseRegistry } from "./hostRegistry.ts";
 import { laneFailure, needsAttention, officialHome, runLane, type LaneResult, type LaneStep } from "./madp.ts";
@@ -61,6 +62,9 @@ export interface WorkAsk {
   /** Live tests ("<repo>:<path>") that run again in the checks after the deploy (`madp accept --also`) without being the
    *  round's targets: the failing ones the round before's diagnosis put in the environment (their verdict stays). */
   alsoChecks?: string[];
+  /** Who may use the product (productAccess.ts accessModeOf; runOfficialWork fills it): a public one's brief forbids a
+   *  login gate (PUBLIC_RULE). */
+  access?: AccessMode;
 }
 
 const bullets = (xs: string[]): string => xs.map((x) => `- ${x.trim().replace(/^-\s+/, "")}`).join("\n");
@@ -92,7 +96,7 @@ export function describeWork(a: WorkAsk, terms: Terms = privateTerms()): string 
   if (a.built.length) out.push(`## Already in the product (keep working, do not rebuild)\n${bullets(a.built.map((t) => `#${t.number} ${t.title}`))}`);
   if (a.later.length) out.push(`## Coming in later milestones (leave room, do not build now)\n${bullets(a.later)}`);
   const clean = out.map((part, i) => (i === designAt ? part : scrubTask(part, terms))).filter((part) => part.trim());
-  clean.push(`## Ground rules\n- Keep the product's design system, routes and existing behaviour.\n- Plain product wording on every screen; no placeholder or test text.\n- The API and the web app stay consistent: a field the web app shows is one the API returns.\n- ${NEUTRAL_RULE}`);
+  clean.push(`## Ground rules\n${a.access === "public" ? `- ${PUBLIC_RULE}\n` : ""}- Keep the product's design system, routes and existing behaviour.\n- Plain product wording on every screen; no placeholder or test text.\n- The API and the web app stay consistent: a field the web app shows is one the API returns.\n- ${NEUTRAL_RULE}`);
   return `${clean.join("\n\n")}\n`;
 }
 
@@ -629,7 +633,7 @@ export async function runOfficialWork(run: JobRun, app: OfficialApp, ask: WorkAs
   const handoff = await placeHandoff(run, Object.values(app.repos), ask.tickets);
   let r: LaneResult;
   try {
-    fs.writeFileSync(file, describeWork({ ...ask, handoff }));
+    fs.writeFileSync(file, describeWork({ ...ask, handoff, access: ask.access ?? accessModeOf(run.p).mode }));
     if (lane === "quick") {
       r = await runLane(run, ["quick", "--task-file", file, "--project", app.registry, "--env", "dev", ...commit], { projectDir: app.dir, label: "quick", timeoutMs: laneTimeoutMs("quick", deep), onStep, blocksConfigDir, blocksTenant: app.tenant, ...(laneEnv ? { env: laneEnv } : {}) });
       // a task the quick lane cannot place in one repo (exit 2: "ambiguous, give --target", or a fix round whose

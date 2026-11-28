@@ -38,6 +38,7 @@ import { JobFailure, type JobRun } from "../run.ts";
 import { runCommand, type Exec } from "./attach.ts";
 import { serviceRoleIn } from "./blocksOsData.ts";
 import { ensureBlocksOsProductIdentity, type BlocksOsProductIdentity, type EnsureIdentityOptions } from "./blocksOsIdentity.ts";
+import { accessModeOf } from "./productAccess.ts";
 import { GIT_AUTHOR, deployOrder, parseRegistry, registryRepos } from "./hostRegistry.ts";
 
 type Row = Record<string, unknown>;
@@ -313,7 +314,14 @@ export async function firstBuild(c: BlocksOsClient, repo: ReleaseRepo, log: (lin
 /** The server's own short message of an envelope (never carries a secret: Release puts none in its messages). */
 function serverMessage(json: unknown): string {
   const r = rec(json);
-  return pick(r, ["message", "Message"]).replace(/\s+/g, " ").slice(0, 200);
+  // ASP.NET's 400 for a refused request body (ValidationProblemDetails: title + errors {Field: [messages]}) and
+  // Release's DataValidationExceptionFilter (BaseResponse errors {field: message}) carry no "message".
+  const errs = rec(r.errors ?? r.Errors);
+  const fields = Object.entries(errs)
+    .map(([k, v]) => `${k}: ${(Array.isArray(v) ? v.map(text) : [text(v)]).filter(Boolean).join("; ")}`)
+    .join(", ");
+  const msg = pick(r, ["message", "Message"]) || [pick(r, ["title", "Title"]), fields].filter(Boolean).join(" ");
+  return msg.replace(/\s+/g, " ").slice(0, 300);
 }
 
 /** The repo as Release stores it (GET /Build/repo-details: {data: {repo, build, totalCount}}), null when unreadable. */
@@ -332,6 +340,12 @@ const idOf = (v: unknown): string => pick(rec(v), ["id", "Id", "itemId", "ItemId
  *  (it answers isSuccess true with "Failed to update." when the write did not go through, and isSuccess false only
  *  for "Repository not found."), so the stored repo is read first, the whole settings object is sent back (its own
  *  hosting ids, custom domain and custom-domain-only flag, DeploymentType Auto) and the stored repo is read again.
+ *  The request body (RepoUpdateRequest) is a non-nullable-string DTO under <Nullable>enable</Nullable> with
+ *  [ApiController], so ASP.NET treats RepoId, HostingProviderId, RegionId, MachineConfigId, DeploymentType,
+ *  CustomDomain and LastDeploymentStatus as [Required] (blank counts as missing) and answers 400 "One or more
+ *  validation errors occurred." before the service runs. All seven are sent non-blank: LastDeploymentStatus is the
+ *  stored one (written back unchanged); with no custom domain the repo's own default domain is sent as CustomDomain
+ *  with IsCustomDomainOnly true, so the deployed domain set stays exactly the default domain (setDomain).
  *  A few tries with a pause; false (and one log line with the server's answer) when it still is not on Auto. */
 export async function enableAutoDeploy(c: BlocksOsClient, repo: ReleaseRepo, hosting: Hosting, o: { log: (line: string) => void; sleep: (ms: number) => Promise<void>; tries?: number }): Promise<boolean> {
   const tries = o.tries ?? 3;
@@ -343,17 +357,28 @@ export async function enableAutoDeploy(c: BlocksOsClient, repo: ReleaseRepo, hos
     const provider = idOf(ds.hostingProvider ?? ds.HostingProvider) || hosting.hostingProviderId || "";
     const region = idOf(ds.region ?? ds.Region) || hosting.regionId || "";
     const machine = idOf(ds.machineConfig ?? ds.MachineConfig) || hosting.machineConfigId || "";
-    const custom = pick(current ?? {}, ["customDeploymentUrl", "CustomDeploymentUrl"]);
-    const customOnly = current ? (current.isCustomDomainOnly ?? current.IsCustomDomainOnly) : undefined;
+    const custom = pick(current ?? {}, ["customDeploymentUrl", "CustomDeploymentUrl"]) || repo.customUrl;
+    const fallback = pick(current ?? {}, ["defaultDeploymentUrl", "DefaultDeploymentUrl"]) || repo.defaultUrl;
+    const stored = current ? (current.isCustomDomainOnly ?? current.IsCustomDomainOnly) : undefined;
+    const customOnly = custom ? (typeof stored === "boolean" ? stored : undefined) : fallback ? true : undefined;
+    const status = pick(current ?? {}, ["lastDeploymentStatus", "LastDeploymentStatus"]);
     const body: Row = {
       RepoId: repo.id,
       HostingProviderId: provider,
       RegionId: region,
       MachineConfigId: machine,
       DeploymentType: "Auto",
-      ...(custom ? { CustomDomain: custom } : {}),
+      CustomDomain: custom || fallback,
+      LastDeploymentStatus: status,
       ...(typeof customOnly === "boolean" ? { IsCustomDomainOnly: customOnly } : {}),
     };
+    const blank = ["HostingProviderId", "RegionId", "MachineConfigId", "CustomDomain", "LastDeploymentStatus"].filter((k) => !text(body[k]));
+    if (blank.length) {
+      // the server would only answer 400 for these; read the repo again after a pause (a build may still be filling it)
+      last = `not sent: the stored repo has no ${blank.join(", ")}`;
+      if (i < tries - 1) await o.sleep(3_000 * (i + 1));
+      continue;
+    }
     const r = await c.call("release", "POST", "/Build/repo-settings-update", body);
     last = `HTTP ${r.status}${serverMessage(r.json) ? `: ${serverMessage(r.json)}` : ""}`;
     if (r.status >= 200 && r.status < 300 && rec(r.json).isSuccess !== false) {
@@ -698,7 +723,10 @@ export async function deployOnBlocksOs(run: JobRun, app: BlocksOsTarget, step: (
     if (!appDomain) throw new JobFailure("Blocks Release shows no web address for the app's repository yet. Start it again in a few minutes; if it fails again, ask the engine team to look into it.", "blocks_os.no_domain");
     const syncScript = path.join(local.path, "scripts", "data-sync.mjs");
     const serviceRole = serviceRoleIn(fs.existsSync(syncScript) ? fs.readFileSync(syncScript, "utf8") : "") || text(blocksOsEnv().MF_BLOCKS_OS_SERVICE_ROLE) || undefined;
-    const identity = await (deps.identity ?? ensureBlocksOsProductIdentity)({ client: c, projectId: run.projectId, name: app.name, dir: path.dirname(app.registry), appDomain, ...(serviceRole ? { serviceRole } : {}), log: (l) => run.log(l) });
+    // who may use it follows its requirements (productAccess.ts): a public product gets no login client and no sign-up
+    const access = accessModeOf(run.p);
+    run.log(`blocks os release: ${access.mode === "public" ? "a public product" : "a product with accounts"} (${access.reason})`);
+    const identity = await (deps.identity ?? ensureBlocksOsProductIdentity)({ client: c, projectId: run.projectId, name: app.name, dir: path.dirname(app.registry), appDomain, ...(serviceRole ? { serviceRole } : {}), access: access.mode, log: (l) => run.log(l) });
     const args = appBuildArgs(identity, { tenantId: c.tenantId, appDomain, origins: [linked.defaultUrl, linked.customUrl] });
     const secrets = [identity.serviceClientSecret, identity.sessionSecret];
     await syncBuildArgs(c, linked.id, args, (l) => run.log(l));

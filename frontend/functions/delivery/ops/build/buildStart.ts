@@ -8,17 +8,22 @@
  * gets a new preview (preview.deploy) instead: the build's code is on dev already, and the preview deploys or checks
  * it. The answer names what was queued (`kind`) and whether it was a job that already runs (`existing`), so the page
  * never says it requested something it did not.
+ *
+ * A milestone that is built (its preview is ready) and still has open feedback (fix tickets, Source "feedback", not
+ * done) while no build runs: its feedback round stopped (the build.run milestone.feedback queued failed or was
+ * cancelled). The start then queues that round again: a build.run of the milestone with { feedback: true }, the same
+ * job milestone.feedback queues.
  */
 import { defineDeliveryOp, fail, idArg, startEngineJob, strictArgs } from "../common";
 import type { ReadPorts } from "../ports";
-import { lockedMilestones, parseJobInput, readMilestones } from "../rows";
+import { activeDeliveryJobs, lockedMilestones, parseJobInput, readMilestones } from "../rows";
 import { journeyStep } from "../../../../src/domain/journey";
 import { nextMilestoneToBuild } from "../../../../src/domain/delivery";
 
 const ACTIVE = new Set(["queued", "claimed", "running"]);
 
 const readTickets = (ports: ReadPorts, projectId: string) =>
-  ports.query("Ticket", { ProjectId: projectId }, { fields: ["ItemId", "MilestoneId"] });
+  ports.query("Ticket", { ProjectId: projectId }, { fields: ["ItemId", "MilestoneId", "Source", "Column"] });
 const readJobs = (ports: ReadPorts, projectId: string) =>
   ports.query("EngineJob", { ProjectId: projectId, Kind: { in: ["build.run", "change.build", "preview.deploy"] } });
 
@@ -60,6 +65,9 @@ export const buildStartOp = defineDeliveryOp({
     if (milestone.ScopeVersion !== project.CurrentScopeVersion) {
       fail("invalid_input", "delivery.build.otherScopeVersion");
     }
+
+    // a built milestone with open feedback: its feedback round starts again (never a build of the next milestone)
+    if (milestone.Status === "preview-ready") return feedbackAgain(ctx, milestoneId, milestone, tickets as any[], jobs as any[]);
 
     const counts: Record<string, number> = {};
     for (const t of tickets as any[]) {
@@ -161,3 +169,28 @@ export const buildStartOp = defineDeliveryOp({
     return { jobId: job.jobId, existing: job.existing, kind: "build.run", jobStatus: job.status };
   },
 });
+
+/** The feedback round of a built milestone again: open feedback, no build of it running, nothing else at work. */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+async function feedbackAgain(ctx: any, milestoneId: string, milestone: any, tickets: any[], jobs: any[]) {
+  const { ports, projectId, workspaceId } = ctx;
+  const open = tickets.filter((t) => t.MilestoneId === milestoneId && t.Source === "feedback" && t.Column !== "done");
+  if (open.length === 0) fail("invalid_input", "delivery.build.noOpenFeedback");
+  const input = (j: any) => parseJobInput(j) ?? {};
+  const mine = jobs.filter((j) => j.Kind === "build.run" && input(j).milestoneId === milestoneId && input(j).afterDeploy !== true);
+  const running = mine.find((j) => ACTIVE.has(j.Status));
+  if (running) return { jobId: running.ItemId as string, existing: true, kind: "build.run", jobStatus: String(running.Status), feedback: true };
+  if ((await activeDeliveryJobs(ctx)).length > 0) fail("conflict", "delivery.build.active");
+  // n counts every finished build of the milestone (none runs here): the key never names an earlier round
+  const job = await startEngineJob(ports, {
+    workspaceId,
+    projectId,
+    kind: "build.run",
+    input: { projectId, milestoneId, feedback: true },
+    dedupeKey: `build.run:${projectId}:${milestoneId}:feedback-again:${mine.length + 1}`,
+    createdByUserId: ctx.caller.userId,
+  }, { field: "milestoneId", id: milestoneId });
+  if (!job.existing) await ctx.after(() => ctx.audit("build.start", "EngineJob", job.jobId, { milestoneId, feedback: true }));
+  await ctx.notifyFollowers({ kind: "build.started", discriminator: job.jobId, params: { milestoneName: String(milestone.Name ?? "") }, withActor: !job.existing });
+  return { jobId: job.jobId, existing: job.existing, kind: "build.run", jobStatus: job.status, feedback: true };
+}

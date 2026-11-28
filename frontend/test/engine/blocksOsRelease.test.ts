@@ -42,7 +42,7 @@ function fakeBlocks(o: { connected?: boolean; deployed?: boolean; auto?: boolean
   const releaseRow = () => ({
     itemId: "rel-1", repoName: ghRepo.full_name, branch: "dev", repoUrl: ghRepo.html_url, SourceRepoId: String(ghRepo.id),
     deploymentType: auto ? "Auto" : "Manual", deployedNamespace: deployed ? "ns-1" : "",
-    defaultDeploymentUrl: "https://ludo-xyz.dev.blocksdevelopers.com",
+    defaultDeploymentUrl: "https://ludo-xyz.dev.blocksdevelopers.com", lastDeploymentStatus: deployed ? "Succeeded" : "",
   });
   const client: BlocksOsClient = {
     tenantId: TENANT,
@@ -71,11 +71,16 @@ function fakeBlocks(o: { connected?: boolean; deployed?: boolean; auto?: boolean
         case "release POST /Build/run-build":
           deployed = true;
           return { status: 200, json: { isSuccess: true, data: { buildId: "b-first" } } };
-        case "release POST /Build/repo-settings-update":
+        case "release POST /Build/repo-settings-update": {
+          // ASP.NET's implicit [Required] on RepoUpdateRequest's non-nullable strings (<Nullable>enable</Nullable>)
+          const req = ["RepoId", "HostingProviderId", "RegionId", "MachineConfigId", "DeploymentType", "CustomDomain", "LastDeploymentStatus"];
+          const missing = req.filter((k) => !String((body as Record<string, unknown>)[k] ?? "").trim());
+          if (missing.length) return { status: 400, json: { title: "One or more validation errors occurred.", status: 400, errors: Object.fromEntries(missing.map((k) => [k, [`The ${k} field is required.`]])) } };
           // the real service answers isSuccess true with "Failed to update." when its write did not go through
           if (o.autoSticks === false) return { status: 200, json: { isSuccess: true, message: "Failed to update." } };
           auto = (body as { DeploymentType?: string }).DeploymentType === "Auto";
           return { status: 200, json: { isSuccess: true, message: "Repository updated successfully." } };
+        }
         case "release GET /Build/repo-details":
           return { status: 200, json: { isSuccess: true, data: { repo: { ...releaseRow(), ...(o.stored ?? {}) }, build: [{ itemId: "b-hook", commitId: "abc1234", createdDate: new Date().toISOString(), status: "Running" }], totalCount: 1 } } };
         case "release GET /RepoSecret/value":
@@ -354,13 +359,37 @@ describe("Blocks OS release: automatic deploys and the smoke test", () => {
     const stored = { deploySettings: { hostingProvider: { id: "prov-9" }, region: { id: "reg-9" }, machineConfig: { id: "m-9" } }, customDeploymentUrl: "ludo.example", isCustomDomainOnly: false };
     const b = fakeBlocks({ deployed: true, stored });
     expect(await enableAutoDeploy(b.client, rel, { hostingProviderId: "prov-1" }, { log: () => undefined, sleep: async () => undefined })).toBe(true);
-    expect(b.calls.find((c) => c.path === "/Build/repo-settings-update")!.body).toEqual({ RepoId: "rel-1", HostingProviderId: "prov-9", RegionId: "reg-9", MachineConfigId: "m-9", DeploymentType: "Auto", CustomDomain: "ludo.example", IsCustomDomainOnly: false });
+    expect(b.calls.find((c) => c.path === "/Build/repo-settings-update")!.body).toEqual({ RepoId: "rel-1", HostingProviderId: "prov-9", RegionId: "reg-9", MachineConfigId: "m-9", DeploymentType: "Auto", CustomDomain: "ludo.example", LastDeploymentStatus: "Succeeded", IsCustomDomainOnly: false });
+  });
+
+  it("with no custom domain the default domain is sent as the only domain, so the validator's required fields are all there", async () => {
+    const stored = { deploySettings: { hostingProvider: { id: "prov-9" }, region: { id: "reg-9" }, machineConfig: { id: "m-9" } } };
+    const b = fakeBlocks({ deployed: true, stored });
+    expect(await enableAutoDeploy(b.client, rel, {}, { log: () => undefined, sleep: async () => undefined })).toBe(true);
+    expect(b.calls.find((c) => c.path === "/Build/repo-settings-update")!.body).toEqual({ RepoId: "rel-1", HostingProviderId: "prov-9", RegionId: "reg-9", MachineConfigId: "m-9", DeploymentType: "Auto", CustomDomain: "https://ludo-xyz.dev.blocksdevelopers.com", LastDeploymentStatus: "Succeeded", IsCustomDomainOnly: true });
+  });
+
+  it("a 400 from the request validator is logged with its field messages", async () => {
+    const b = fakeBlocks({ deployed: true });
+    const real = b.client.call.bind(b.client);
+    b.client.call = async (s, m, p, body) => (p === "/Build/repo-settings-update" ? real(s, m, p, { ...(body as object), LastDeploymentStatus: "" }) : real(s, m, p, body));
+    const logs: string[] = [];
+    expect(await enableAutoDeploy(b.client, rel, { hostingProviderId: "prov-1", regionId: "reg-1", machineConfigId: "m-1" }, { log: (l) => logs.push(l), sleep: async () => undefined, tries: 1 })).toBe(false);
+    expect(logs.join("\n")).toMatch(/HTTP 400: One or more validation errors occurred\. LastDeploymentStatus: The LastDeploymentStatus field is required\./);
+  });
+
+  it("nothing is sent while the stored repo lacks a required value (no hosting known)", async () => {
+    const b = fakeBlocks({ deployed: true });
+    const logs: string[] = [];
+    expect(await enableAutoDeploy(b.client, rel, {}, { log: (l) => logs.push(l), sleep: async () => undefined })).toBe(false);
+    expect(b.calls.filter((c) => c.path === "/Build/repo-settings-update")).toHaveLength(0);
+    expect(logs.join("\n")).toMatch(/not sent: the stored repo has no HostingProviderId, RegionId, MachineConfigId/);
   });
 
   it("an answer of success that did not stick is retried, then logged with the server's words", async () => {
     const b = fakeBlocks({ deployed: true, autoSticks: false });
     const logs: string[] = [];
-    expect(await enableAutoDeploy(b.client, rel, {}, { log: (l) => logs.push(l), sleep: async () => undefined })).toBe(false);
+    expect(await enableAutoDeploy(b.client, rel, { hostingProviderId: "prov-1", regionId: "reg-1", machineConfigId: "m-1" }, { log: (l) => logs.push(l), sleep: async () => undefined })).toBe(false);
     expect(b.calls.filter((c) => c.path === "/Build/repo-settings-update")).toHaveLength(3);
     expect(logs.join("\n")).toMatch(/automatic deploys could not be switched on \(HTTP 200: Failed to update\. \(the repo still reads Manual\)\)/);
   });

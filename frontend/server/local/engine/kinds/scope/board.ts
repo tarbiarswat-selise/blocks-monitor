@@ -24,6 +24,7 @@ import { early } from "../../ai/index.ts";
 import { planEstimateHours } from "../../../../../src/domain/engineEstimate";
 import { estimateField, readCalibration } from "../../estimates.ts";
 import { aiTasks } from "./ai.ts";
+import { accessModeOf, accountNeedIn, type AccessMode } from "../../official/productAccess.ts";
 import { WORDS, actorsOf, actorsPlural, includedFeatures, mentions, type FeatureInfo } from "./common.ts";
 
 export interface PlanTicket {
@@ -175,6 +176,11 @@ export function planDeps(plan: readonly PlanTicket[], milestones: { number: numb
   return planDependencies({ items, features });
 }
 
+/** The cross-cutting tasks without sign-in and roles for a public product (pure). */
+export function withoutSignInTasks(tasks: Task[][], access: AccessMode): Task[][] {
+  return access === "public" ? tasks.map((m) => m.filter((t) => t.kind !== "access" && t.tag !== "auth" && !accountNeedIn(`${t.title}`))) : tasks;
+}
+
 /** The tickets of the plan, in board order (pure). */
 export function planTickets(o: {
   milestones: { id: string; number: number; features: FeatureInfo[] }[];
@@ -239,7 +245,7 @@ export async function boardPlan(run: JobRun): Promise<KindResult> {
   await run.wait(3);
   if (milestones.length === 0) return { outputs: [], message: `Scope v${version} has no milestones to plan.` };
 
-  const tasks = (await tasksAi) ?? tasksFor({
+  const crossTasks = (await tasksAi) ?? tasksFor({
     milestones,
     all: features,
     projectName: p.name,
@@ -248,6 +254,8 @@ export async function boardPlan(run: JobRun): Promise<KindResult> {
     repoName: p.repo.name,
     brief: briefFactsOf(p).description,
   });
+  // a public product (official/productAccess.ts: no requirement needs accounts) gets no sign-in task
+  const tasks = withoutSignInTasks(crossTasks, accessModeOf(p).mode);
   const plan = planTickets({ milestones, tasks });
   const deps = planDeps(plan, milestones);
   const cal = await calibration;

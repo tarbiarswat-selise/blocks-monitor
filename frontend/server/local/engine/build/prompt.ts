@@ -6,6 +6,7 @@ import { num, str, strs, type ProjectView } from "../context.ts";
 import { parseProductPrototype } from "../../../../src/domain/factoryDesign";
 import { briefFactsOf } from "../../../../src/domain/projectBrief";
 import { productTenantOf } from "../../../blocks/blocksOs/productTenant.ts";
+import { accessModeOf, PUBLIC_RULE } from "../official/productAccess.ts";
 
 export interface BuildTicket {
   id: string;
@@ -57,6 +58,8 @@ export function productBrief(p: ProjectView): string {
   } else if (product.tenantId) {
     out.push(`## Blocks OS project identity\nActual product project ID (SDK projectKey and CLI --project): ${product.tenantId}.\nFactory record ID (internal references only, never a Blocks tenant): ${p.id}.\nUse the root blocks-project.json identity for the generated app. Never use the Factory tenant, a cached CLI selection, a made-up ID, or the Factory record ID for product schemas, services or deployment. Use the Blocks SDK for app calls and the Blocks CLI for admin work; explicit --account and --project are required. Cloud mutations require dry-run and approval.`);
   }
+  const access = accessModeOf(p);
+  if (access.mode === "public") out.push(`## Access\n${PUBLIC_RULE}`);
   const about = briefFactsOf(p);
   const facts = [
     p.client && `Client: ${p.client}${str(pr.ClientRegion) ? ` (${str(pr.ClientRegion)})` : ""}`,

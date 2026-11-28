@@ -201,6 +201,45 @@ describe("build.start never answers a finished job", () => {
   });
 });
 
+describe("build.start on a built milestone: its stopped feedback round starts again", () => {
+  /** Milestone 1 built with one open feedback ticket whose round (build.run feedback) stopped. */
+  async function stoppedRound(status: "failed" | "cancelled" = "failed") {
+    const m = milestones();
+    const fb = await call(m.w, milestoneFeedbackOp, "milestone.feedback", { milestoneId: m.ids[0], text: "The dice should roll twice on a six." }, "fb-1");
+    expect(fb.ok, JSON.stringify(fb)).toBe(true);
+    await m.w.ports.update("EngineJob", data(fb).jobId, { Status: status, Message: "Sign in again so the team can keep building." });
+    return { ...m, roundId: data(fb).jobId as string };
+  }
+
+  it("queues the feedback round again (a new job, feedback: true), never the stopped one", async () => {
+    const { w, ids, roundId } = await stoppedRound();
+    const res = await call(w, buildStartOp, "build.start", { milestoneId: ids[0] }, "again-1");
+    expect(res.ok, JSON.stringify(res)).toBe(true);
+    expect(data(res)).toMatchObject({ kind: "build.run", existing: false, jobStatus: "queued", feedback: true });
+    expect(data(res).jobId).not.toBe(roundId);
+    const row = jobRow(w, data(res).jobId)!;
+    expect(JSON.parse(String(row.InputJson))).toMatchObject({ milestoneId: ids[0], feedback: true });
+    // started while that one runs: the same job is answered
+    const again = await call(w, buildStartOp, "build.start", { milestoneId: ids[0] }, "again-2");
+    expect(data(again)).toMatchObject({ jobId: data(res).jobId, existing: true, feedback: true });
+  });
+
+  it("a cancelled round too; a key that names a finished job never answers it", async () => {
+    const { w, ids } = await stoppedRound("cancelled");
+    const stale = keyNamesFinishedJob(w, "failed");
+    const res = await call(w, buildStartOp, "build.start", { milestoneId: ids[0] }, "again-3");
+    reallyStarted(w, data(res).jobId, stale);
+  });
+
+  it("refused without open feedback, or while another build runs", async () => {
+    const { w, ids } = milestones();
+    expect(err(await call(w, buildStartOp, "build.start", { milestoneId: ids[0] }, "nofb"))).toMatchObject({ messageKey: "delivery.build.noOpenFeedback" });
+    const busy = await stoppedRound();
+    await call(busy.w, buildStartOp, "build.start", { milestoneId: busy.ids[2] }, "m3");
+    expect(err(await call(busy.w, buildStartOp, "build.start", { milestoneId: busy.ids[0] }, "again-4"))).toMatchObject({ code: "conflict", messageKey: "delivery.build.active" });
+  });
+});
+
 describe("cr.startBuild never answers a finished job, and never leaves a change building without one", () => {
   it("the key of its next build names the earlier, finished build: a new job is queued and the change builds", async () => {
     const { w, crId } = change({ Status: "approved", Analysis: ANALYSIS, DecidedAt: FX.now });

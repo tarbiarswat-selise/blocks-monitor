@@ -332,3 +332,31 @@ describe("pure helpers", () => {
     expect(loginClientChange({ ...fits, redirectUris: [] }, ["https://a/login/callback"], "https://d")).toEqual({ redirectUris: ["https://a/login/callback"] });
   });
 });
+
+describe("ensureBlocksOsProductIdentity for a public product (productAccess.ts)", () => {
+  it("keeps the service identity and the session secret, but turns on no login, makes no login client and no sign-up", async () => {
+    const iam = fakeIam();
+    const dir = tmp();
+    const id = await run(iam, dir, { serviceRole: "ludo-service", access: "public" });
+    expect(id).toMatchObject({ oidcClientId: "", serviceClientId: "cc-1", serviceClientSecret: "secret-1", serviceRole: "ludo-service", access: "public" });
+    expect(id.signIn).toBeUndefined();
+    expect(id.sessionSecret.length).toBeGreaterThanOrEqual(32);
+    expect(iam.state.config.isOidcEnabled).toBe(false);
+    expect(iam.state.clients).toEqual([]);
+    expect(iam.state.signUp.isEmailPasswordSignUpEnabled).toBe(false);
+    const touched = iam.calls.map((c) => c.path);
+    for (const p of ["/auth/config", "/oidc-clients", "/iam/signup-settings", "/iam/signup-settings/admin", "/iam/login-policy", "/auth/identity-providers"]) expect(touched).not.toContain(p);
+    expect(iam.state.roles.map((r) => r.slug)).toEqual(["ludo-service"]);
+    // a second run answers the same, still without a login client
+    expect(await run(iam, dir, { serviceRole: "ludo-service", access: "public" })).toEqual(id);
+    expect(iam.state.clients).toEqual([]);
+  });
+
+  it("without access (accounts) sets up the login as before", async () => {
+    const iam = fakeIam();
+    const id = await run(iam, tmp(), { access: "accounts" });
+    expect(id.oidcClientId).toBe("oidc-1");
+    expect(id.access).toBe("accounts");
+    expect(iam.state.signUp.isEmailPasswordSignUpEnabled).toBe(true);
+  });
+});

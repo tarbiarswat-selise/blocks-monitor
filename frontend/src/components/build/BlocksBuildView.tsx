@@ -38,7 +38,7 @@ import { formatDateTime } from "@/lib/dates";
 import { formatNumber } from "@/i18n/format";
 import { STEP_TABS, STEP_TAB_LABEL, linkedTimelineStage, resolveStepTab, searchWithStepTab, searchWithoutStage, type StepTab } from "./buildTabs";
 import { buildGate } from "./blocksBuild";
-import { checkEngineGrant, signInForEngineGrant } from "./engineGrant";
+import { checkEngineGrant, RESUME_START, resumePath, signInForEngineGrant } from "./engineGrant";
 import { BlocksChangeBuildView } from "./BlocksChangeBuildView";
 import { ChangeRequestLayer } from "@/components/changes/ChangeRequestLayer";
 import { BuildOverview } from "./BuildOverview";
@@ -175,6 +175,9 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
   // the engine's grant on the person's own Blocks OS project, checked before a build starts (engineGrant.ts)
   const [grantIssue, setGrantIssue] = useState<"sign_in" | "not_registered" | "unavailable" | null>(null);
   const [grantPending, setGrantPending] = useState(false);
+  // the start to run once back from the engine-grant sign-in (set below, read by the effect before the first render)
+  const runAgain = useRef<((milestoneId: string) => void) | null>(null);
+  const resumed = useRef(false);
   // the build and preview jobs on the page when a start was requested: its "requested" line shows until its job is here
   const [requestedOver, setRequestedOver] = useState<ReadonlySet<string> | null>(null);
   const [studioSeen, setStudioSeen] = useState(false);
@@ -239,6 +242,16 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
   // an existing product attached as it is live works through change requests: its words say so from the first frame
   const live = attachedLive(record ?? null);
   const frame = { title, subject: ctx.project?.name ?? record?.name, role: BUILD_ROLE.who, deliverable: (live ? CHANGE_BUILD_ROLE : BUILD_ROLE).delivers };
+  // back from the engine-grant sign-in a start asked for (?resumeStart=<milestone>): that start runs now, once
+  const readsDone = !(milestones.isLoading || tickets.isLoading || jobsLoading || previews.isLoading || changes.isLoading) && record !== undefined;
+  const resumeId = params.get(RESUME_START);
+  useEffect(() => {
+    if (!resumeId || !readsDone || resumed.current) return;
+    resumed.current = true;
+    setParams((prev) => { const next = new URLSearchParams(prev); next.delete(RESUME_START); return next; }, { replace: true });
+    runAgain.current?.(resumeId);
+  }, [resumeId, readsDone, setParams]);
+
   if (ctx.status === "loading") return <StepFrame {...frame} status={t("build.page.loading", "Loading the build…")} statusTone="waiting" />;
   if (ctx.status === "not_found") {
     return <StepFrame {...frame}><Card><EmptyState title={t("build.page.notFoundTitle", "This project doesn't exist")} text={t("build.page.notFoundText", "It may have been removed, or you are not a member of its workspace.")} /></Card></StepFrame>;
@@ -330,6 +343,7 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
     milestones: list, tickets: tickets.data, previewOf, jobs, gate,
     tests: testsOf,
     canAccept: canRun,
+    canRun,
     feedback: (id) => feedbackCount(tickets.data, id),
     previewOpened: (id) => openedPreviews.opened(previewOf(id)?.id),
     change: changeBuild,
@@ -402,6 +416,18 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
       else setGrantIssue(check.code);
     });
   };
+  // the build stopped because the engine's grant is gone: a fresh sign-in first, then the same start (on the way back
+  // from the sign-in, ?resumeStart= runs it); with the grant still in place the start runs right away
+  const signInThenRun = (milestoneId: string) => {
+    accept.reset(); feedbackOp.reset(); setCancelled(false); setCancelError(null); setGrantIssue(null);
+    if (!record?.blocksOsProjectRef) return runBuild(milestoneId);
+    setGrantPending(true);
+    void signInForEngineGrant(projectId, resumePath(window.location.pathname, window.location.search, milestoneId)).then((check) => {
+      if (check.ok) { setGrantPending(false); runBuild(milestoneId); return; }
+      if (check.code !== "sign_in") { setGrantPending(false); setGrantIssue(check.code); }
+    });
+  };
+  runAgain.current = canRun ? runBuild : null;
   const signInForGrant = () => {
     setGrantPending(true);
     void signInForEngineGrant(projectId).then((check) => {
@@ -427,8 +453,14 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
     case "start":
       primary = {
         label: step.primary.label, icon: <Hammer size={16} strokeWidth={1.75} aria-hidden />, disabled: step.primary.disabled,
-        reason: step.primary.reason ?? undefined, pending: start.pending || grantPending, pendingLabel: step.previewOnly ? t("build.page.requestingPreview", "Requesting the preview…") : t("build.page.starting", "Starting the build…"),
-        onClick: () => gate.milestone && runBuild(gate.milestone.id),
+        reason: step.primary.reason ?? undefined, pending: start.pending || grantPending,
+        pendingLabel: step.feedbackStopped ? t("build.page.requestingFeedback", "Requesting the work on your feedback…") : step.previewOnly ? t("build.page.requestingPreview", "Requesting the preview…") : t("build.page.starting", "Starting the build…"),
+        onClick: () => {
+          // a stopped feedback round names its own milestone; any other start is the gate's next milestone
+          const target = step.primary.milestoneId ?? gate.milestone?.id;
+          if (!target) return;
+          if (step.primary.signIn) signInThenRun(target); else runBuild(target);
+        },
       };
       break;
     case "watch":
@@ -592,7 +624,7 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
         signedOff={signedOff}
         notices={<>
         <BlocksConnectNotice jobs={jobs} />
-          {requestedShown && (step.phase === "ready" || step.phase === "planning" || step.phase === "stopped") && <p role="status" className="text-[13px] text-[rgb(var(--c-success-text))]">{start.success}</p>}
+          {requestedShown && (step.phase === "ready" || step.phase === "planning" || step.phase === "stopped" || step.feedbackStopped) && <p role="status" className="text-[13px] text-[rgb(var(--c-success-text))]">{start.success}</p>}
           {step.stopReason && !requestedShown && <p role="status" className="text-[13px] text-danger">{step.stopReason}</p>}
           {cancelled && <p role="status" className="text-[13px] text-[rgb(var(--c-success-text))]">{t("build.page.cancelled", "The build was cancelled.")}</p>}
           {grantIssue === "sign_in" && <p role="status" className="flex flex-wrap items-center gap-3 text-[13px] text-ink">

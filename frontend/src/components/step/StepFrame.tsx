@@ -361,7 +361,7 @@ export function StepFrame({
             {eyebrow && <div className="mb-0.5 text-[13px] text-ink3">{eyebrow}</div>}
             <h1 className="text-[26px] font-medium leading-tight tracking-[-0.02em] sm:text-[30px]">
               {title}
-              {subject ? <span className="font-normal text-ink3"><span aria-hidden> · </span><span className="sr-only">, </span>{subject}</span> : null}
+              {subject ? <span className="font-normal text-ink3"> · {subject}</span> : null}
             </h1>
           </div>
           {(extrasNode || action) && (

@@ -1,4 +1,4 @@
-/** Dashboard: the workspace at a glance. A strip of four numbers (projects, in build, released, waiting for you), the
+/** Dashboard: everything at a glance. A strip of four numbers (projects, in build, released, waiting for you), the
  *  "Live now" 3D office of the focused project (display only, driven by the team's real work), the project list with
  *  where each one stands, and three cards: recent activity, releases, and what is waiting for you. */
 import { openGuidedStart } from "@/components/guided/store";
@@ -104,12 +104,11 @@ export function DashboardView() {
     headRo.current.observe(el);
   }, []);
 
-  const workspace = ctx.workspaces.find((w) => w.id === ctx.workspaceId);
   const date = new Date().toLocaleDateString(dateLocale(), { weekday: "long", day: "numeric", month: "long", year: "numeric" });
   const first = profile?.firstName?.trim() ?? "";
   const header = (
     <PageHeader title={greeting(first)}
-      subtitle={workspace ? t("shell.dashboard.subtitleWorkspace", "Everything in {workspace} at a glance · {date}", { workspace: workspace.name, date }) : t("shell.dashboard.subtitle", "Everything at a glance · {date}", { date })}
+      subtitle={t("shell.dashboard.subtitle", "Everything at a glance · {date}", { date })}
       actions={!ready ? <span aria-hidden className="inline-block h-10 w-36 animate-pulse rounded-full bg-surface2" />
         : canCreate ? (
           <div className="flex flex-wrap items-center gap-2">
@@ -198,7 +197,7 @@ export function DashboardView() {
                 <div>
                   <Clapperboard size={28} strokeWidth={1.75} className="mx-auto text-white/70" />
                   <h2 className="mt-3 text-[17px] font-medium">{t("shell.dashboard.liveNow", "Live now")}</h2>
-                  <p className="mt-1 text-[14px] text-white/70">{canCreate ? t("shell.dashboard.liveEmptyCreate", "Start a project and watch your team work on it here.") : t("shell.dashboard.workspaceProjectsAppear", "The projects of this workspace appear here.")}</p>
+                  <p className="mt-1 text-[14px] text-white/70">{canCreate ? t("shell.dashboard.liveEmptyCreate", "Start a project and watch your team work on it here.") : t("shell.dashboard.projectsAppear", "Projects you are part of appear here.")}</p>
                   {!ready ? <span aria-hidden className="mx-auto mt-4 block h-10 w-36 animate-pulse rounded-full bg-surface2" />
                     : canCreate && <Button variant="primary" className="mt-4" onClick={() => openGuidedStart()}>{t("shell.dashboard.startProject", "Start a project")}</Button>}
                 </div>
@@ -228,7 +227,7 @@ export function DashboardView() {
         <Card title={t("shell.dashboard.yourProjects", "Your projects")} icon={<FolderKanban size={18} strokeWidth={1.75} />} className={cn(SCROLL_CARD, "max-lg:max-h-[460px] lg:col-span-4")}
           bodyClassName={cn(SCROLL_BODY, "flex flex-col gap-2.5")}>
           {list.length === 0 ? (
-            <EmptyState title={t("shell.dashboard.noProjects", "No projects yet")} text={canCreate ? t("shell.dashboard.firstProjectAppears", "Your first project appears here once you start it.") : t("shell.dashboard.workspaceProjectsAppear", "The projects of this workspace appear here.")} />
+            <EmptyState title={t("shell.dashboard.noProjects", "No projects yet")} text={canCreate ? t("shell.dashboard.firstProjectAppears", "Your first project appears here once you start it.") : t("shell.dashboard.projectsAppear", "Projects you are part of appear here.")} />
           ) : (
             <>
               {list.slice(0, MAX_LISTED).map((it) => {

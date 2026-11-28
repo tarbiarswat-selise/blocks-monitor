@@ -33,10 +33,22 @@ export async function checkEngineGrant(madpProjectId: string, returnTo?: string)
   }
 }
 
-/** The "Sign in" button: a fresh sign-in address (the earlier one may be stale), then back to this page. */
-export async function signInForEngineGrant(madpProjectId: string): Promise<EngineGrantCheck> {
-  const here = window.location.pathname + window.location.search;
+/** The "Sign in" button: a fresh sign-in address (the earlier one may be stale), then back to this page (or to
+ *  `returnTo`, an in-app path: this page with what to do on the way back). */
+export async function signInForEngineGrant(madpProjectId: string, returnTo?: string): Promise<EngineGrantCheck> {
+  const here = returnTo && returnTo.startsWith("/") && !returnTo.startsWith("//") ? returnTo : window.location.pathname + window.location.search;
   const check = await checkEngineGrant(madpProjectId, here);
   if (!check.ok && check.code === "sign_in") goToIamSignIn(check.redirectUri, here);
   return check;
+}
+
+/** The search parameter that carries a start across the engine-grant sign-in: the milestone to start again once the
+ *  person is back on the Build page. */
+export const RESUME_START = "resumeStart";
+
+/** This page's path with RESUME_START set to `milestoneId` (pure). */
+export function resumePath(pathname: string, search: string, milestoneId: string): string {
+  const q = new URLSearchParams(search);
+  q.set(RESUME_START, milestoneId);
+  return `${pathname}?${q.toString()}`;
 }

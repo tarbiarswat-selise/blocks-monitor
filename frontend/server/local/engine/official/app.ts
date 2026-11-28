@@ -33,6 +33,8 @@ import { productTenantOf } from "../../../blocks/blocksOs/productTenant.ts";
 import { runCommand } from "./attach.ts";
 import { madpPython } from "./home.ts";
 import { syncSchemaFolderOverHttp } from "./blocksOsData.ts";
+import { accessModeOf, type AccessMode } from "./productAccess.ts";
+import { makeAppPublic } from "./publicApp.ts";
 import { SCAFFOLD_DRIVER, deployOnBlocksOs, ensureGithubRepo, githubConnected, GITHUB_LINE, pointAppAtBlocksOs, projectClient, usesBlocksOs, type BlocksOsDeployDeps } from "./blocksOsRelease.ts";
 
 /** The one-repo layout when the installed official engine offers it (new_app.py `--layout`), else its default: the
@@ -83,6 +85,8 @@ export interface State {
   legacy?: boolean;
   /** The official engine's first deploy of a former product's dev commit (firstDeploy.ts). */
   firstDeploy?: { commit: string; at: string };
+  /** Who may use the product when it was scaffolded (productAccess.ts): "public" has no sign-in. */
+  access?: AccessMode;
   /** The product is set up on the user's own Blocks OS project (blocksOsRelease.ts): its app scaffolded without the
    *  Blocks CLI and pointed at that project. */
   blocksOs?: boolean;
@@ -445,7 +449,10 @@ export async function ensureBlocksOsApp(run: JobRun, dir: string, state: State, 
     const [owner = "", repoName = name] = gh.fullName.split("/");
     await step(6, "Setting up the product with the official MADP engine: the app, its repository and its registry.");
     const engineHome = deps.engineHome || officialHome();
-    const oidc = state.oidcClientId || text(p.BlocksOsOidcClientId).trim();
+    // who may use it follows its requirements (productAccess.ts): a public product gets no login client
+    const access = accessModeOf(run.p);
+    run.log(`blocks os set-up ${name}: ${access.mode === "public" ? "a public product" : "a product with accounts"} (${access.reason})`);
+    const oidc = access.mode === "public" ? "" : state.oidcClientId || text(p.BlocksOsOidcClientId).trim();
     const r = await exec(madpPython(), [
       "-B", "-c", SCAFFOLD_DRIVER,
       name, ...layoutArgs(engineHome),
@@ -469,7 +476,9 @@ export async function ensureBlocksOsApp(run: JobRun, dir: string, state: State, 
     if (repoName !== name) fs.writeFileSync(registry, fs.readFileSync(registry, "utf8").replace(`repo: ${owner}/${name}\n`, `repo: ${gh.fullName}\n`));
     const { repos } = readRegistry(registry);
     await pointAppAtBlocksOs(exec, repos[0]!.path, (l) => run.log(l));
-    writeState(dir, { ...readState(dir), name, org: owner, blocksOs: true, ...(oidc ? { oidcClientId: oidc } : {}) });
+    // a public product's app opens without an account (the template always scaffolds the login)
+    if (access.mode === "public") await makeAppPublic(exec, repos[0]!.path, (l) => run.log(l));
+    writeState(dir, { ...readState(dir), name, org: owner, blocksOs: true, access: access.mode, ...(oidc ? { oidcClientId: oidc } : {}) });
   }
   const { repos } = readRegistry(registry);
   const now = readState(dir);

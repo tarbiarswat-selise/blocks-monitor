@@ -72,7 +72,14 @@ export type BuildPhase =
 
 /** `change` opens the change request of the build in focus (its next increment, or its build again, start there). */
 export type BuildPrimaryKind = "start" | "watch" | "preview" | "accept" | "wait" | "release" | "change";
-export interface BuildPrimary { kind: BuildPrimaryKind; label: string; disabled: boolean; reason: string | null }
+export interface BuildPrimary {
+  kind: BuildPrimaryKind; label: string; disabled: boolean; reason: string | null;
+  /** start: the milestone it starts (a stopped feedback round of a built milestone); else the gate's next milestone. */
+  milestoneId?: string;
+  /** start: what stopped is the engine's grant on the person's Blocks OS project, so the start signs in first
+   *  (engineGrant.ts) and then starts again. */
+  signIn?: true;
+}
 
 export type BuildChipId = "milestone" | "tickets" | "preview" | "feedback" | "tests" | "accepted" | "change" | "increment";
 export interface BuildChip {
@@ -102,6 +109,9 @@ export interface BuildStepInput<M extends StepMilestone = StepMilestone> {
   change?: StepChangeBuild | null;
   /** A milestone whose build is on development but whose steps after the deploy are not all finished. */
   unfinished?: (milestoneId: string) => AfterDeployAttention | null;
+  /** The person may start builds (the gate's role check); a stopped feedback round is started again only then.
+   *  Defaults to true. */
+  canRun?: boolean;
   /** The product works through change requests, not milestones (worksByChanges): without a change build to be about,
    *  the step says so instead of speaking of milestones it never had. */
   byChanges?: boolean;
@@ -133,6 +143,9 @@ export interface BuildStepState<M extends StepMilestone = StepMilestone> {
   feedback: { open: number; total: number };
   /** A build runs for feedback on the current (already built) milestone. */
   updating: boolean;
+  /** The current (built) milestone has open feedback but nothing works on it: its feedback round stopped (its build
+   *  failed or was cancelled) or never started. The primary starts that round again. */
+  feedbackStopped: boolean;
   /** The next milestone is built (its newest build succeeded) but its preview is not online: its start is a new
    *  preview, not another build (build.start does the same). */
   previewOnly: boolean;
@@ -157,6 +170,15 @@ export const isAccepted = (m: Pick<StepMilestone, "status" | "acceptedAt">) => B
 /** The plain line a failed job stopped with, or null (a job at work, or one that failed without a line). */
 export const failureReason = (job: Pick<EngineJob, "status" | "message"> | null | undefined): string | null =>
   job?.status === "failed" && job.message ? job.message : null;
+
+const GRANT_LINE = /sign in again so the team can keep building/i;
+/** True when a job stopped because the engine's grant on the person's Blocks OS project is gone
+ *  (server/blocks/blocksOs/client.ts BlocksOsGrantExpired, code blocks_os.grant_expired): the way on is a sign-in, then
+ *  the same start again. */
+export function stoppedOnGrant(job: Pick<EngineJob, "status" | "message" | "errorCode"> | null | undefined): boolean {
+  if (!job || (job.status !== "failed" && job.status !== "cancelled")) return false;
+  return /grant_expired/.test(job.errorCode ?? "") || GRANT_LINE.test(job.message ?? "");
+}
 
 /** The line while a job waits for a person to approve the product's Blocks sign-in (the "Connect to Blocks" card). */
 export const WAITING_FOR_YOU = "Waiting for you: connect to Blocks";
@@ -426,6 +448,12 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
   const preview = current ? input.previewOf(current.id) : null;
   const fb = current ? input.feedback(current.id) : { open: 0, total: 0 };
   const updating = Boolean(build && buildingOf && isBuilt(buildingOf));
+  // open feedback on the built milestone waiting for you, and nothing at work (no build, preview, change build or the
+  // steps after a deploy): the team is NOT working on it. Its newest build is that feedback round (it failed or was
+  // cancelled), or none was queued (feedback given while another build ran that the engine did not pick up).
+  const feedbackStopped = phase === "review" && fb.open > 0 && !build && !deploy && !change && !finishing;
+  const feedbackRound = feedbackStopped && current ? jobs.find((j) => j.kind === "build.run" && milestoneOfJob(j) === current.id) ?? null : null;
+  const roundStopped = Boolean(feedbackRound && (feedbackRound.status === "failed" || feedbackRound.status === "cancelled"));
   // the agent line names the milestone the team works on, which can differ from the one waiting for you
   const bm = buildingOf ?? current;
   const dm = deployingOf ?? current;
@@ -436,6 +464,10 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
   // why the build (or the preview) the step is about stopped: its job's own plain line
   const stoppedJob = phase === "stopped" ? (previewStopped ? nextPreview : lastBuild) : null;
   let stopReason = failureReason(stoppedJob);
+  if (feedbackStopped && roundStopped) {
+    stopReason = failureReason(feedbackRound) ?? (feedbackRound?.status === "cancelled" ? t("build.step.feedbackRoundCancelled", "The round on your feedback was cancelled.") : null);
+  }
+  const grantStop = stoppedOnGrant(feedbackStopped ? feedbackRound : stoppedJob);
 
   // status line
   let status: string;
@@ -450,6 +482,9 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
     case "review": status = unfinished
       ? ofMilestone(current, (number) => t("build.step.status.reviewUnfinished", "Milestone {number} is ready to try, {unfinished}", { unfinished: unfinishedWords(unfinished), number }), () => t("build.step.status.reviewUnfinishedNext", "The next milestone is ready to try, {unfinished}", { unfinished: unfinishedWords(unfinished) }))
       : ofMilestone(current, (number) => t("build.step.status.review", "Milestone {number} is ready to try", { number }), () => t("build.step.status.reviewNext", "The next milestone is ready to try"));
+      if (feedbackStopped) status = roundStopped
+        ? ofMilestone(current, (number) => t("build.step.status.feedbackStopped", "The work on your feedback for milestone {number} stopped", { number }), () => t("build.step.status.feedbackStoppedNext", "The work on your feedback for the next milestone stopped"))
+        : ofMilestone(current, (number) => t("build.step.status.feedbackWaits", "Your feedback for milestone {number} waits for the development team", { number }), () => t("build.step.status.feedbackWaitsNext", "Your feedback for the next milestone waits for the development team"));
       tone = "attention"; break;
     case "stopped": status = previewStopped
       ? ofMilestone(current, (number) => t("build.step.status.previewStopped", "The preview of milestone {number} did not go online", { number }), () => t("build.step.status.previewStoppedNext", "The preview of the next milestone did not go online"))
@@ -474,6 +509,7 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
     : current ? t("build.step.primary.startMilestone", "Start the build of milestone {number}", { number: current.number }) : t("build.step.primary.start", "Start the build");
   const watch = (): BuildPrimary => ({ kind: "watch", label: t("build.step.primary.watch", "Watch the build"), disabled: false, reason: null });
   const acceptLabel = () => t("build.step.primary.accept", "Accept milestone {number}", { number: current!.number });
+  const canRun = input.canRun ?? true;
   let primary: BuildPrimary;
   switch (phase) {
     case "queued":
@@ -482,10 +518,20 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
     case "deploying":
       primary = { kind: "wait", label: t("build.step.primary.previewGoingOnline", "Preview going online…"), disabled: true, reason: t("build.step.primary.previewOpensSoon", "The preview opens here in a moment.") }; break;
     case "review":
-      primary = !previewReady
+      primary = feedbackStopped && current
+        // nothing works on the open feedback: starting its round again is the one action (never "the team is working")
+        ? {
+          kind: "start", milestoneId: current.id,
+          label: t("build.step.primary.feedbackAgain", "Work in your feedback again"),
+          disabled: !canRun, reason: canRun ? null : t("build.gate.roleCannot", "Your role can't start builds; the project team starts them."),
+        }
+        : !previewReady
         ? { kind: "wait", label: acceptLabel(), disabled: true, reason: t("build.step.primary.previewNotOnline", "The preview isn't online yet.") }
         : fb.open > 0
-          ? { kind: "wait", label: acceptLabel(), disabled: true, reason: t("build.step.primary.feedbackOpen", "The team is still working on your feedback.") }
+          ? { kind: "wait", label: acceptLabel(), disabled: true, reason: (build || change) && !updating
+            // another build runs: the engine picks the open feedback up after it
+            ? t("build.step.primary.feedbackAfter", "The team works on your feedback once the build running now is done.")
+            : t("build.step.primary.feedbackOpen", "The team is still working on your feedback.") }
           : input.canAccept
             // the build is done and waits for you: accepting is the step's one action, the preview link sits next to it
             ? { kind: "accept", label: t("build.step.primary.reviewAccept", "Review and accept milestone {number}", { number: current!.number }), disabled: false, reason: input.previewOpened(current!.id) ? null : t("build.step.primary.tryFirst", "Try the preview first: its link is next to this button.") }
@@ -501,6 +547,13 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
       primary = { kind: "start", label: startLabel, disabled: !input.gate.enabled, reason: input.gate.reason }; break;
     default:
       primary = { kind: "release", label: t("build.step.primary.release", "Go to Release"), disabled: false, reason: null };
+  }
+  // the build stopped because the engine's grant is gone: sign in first, then the same start
+  if (grantStop && primary.kind === "start" && current) {
+    const label = feedbackStopped ? t("build.step.primary.signInFeedbackAgain", "Sign in again and work in your feedback")
+      : previewStopped ? t("build.step.primary.signInPreviewAgain", "Sign in again and put the preview of milestone {number} online", { number: current.number })
+        : t("build.step.primary.signInStartAgain", "Sign in again and start milestone {number}", { number: current.number });
+    primary = { ...primary, label, signIn: true };
   }
 
   // the development team's line, while work runs
@@ -575,8 +628,11 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
     const number = current.number;
     chips.push({
       id: "feedback", label: t("build.step.chip.feedback", "Feedback"), value: fb.open ? t("build.step.chip.feedbackOpen", "{count} open", { count: fb.open }) : fb.total ? t("build.step.chip.feedbackAllDone", "all done") : t("build.step.chip.feedbackNone", "none"),
-      state: fb.open ? "info" : phase === "review" && fb.total === 0 ? "todo" : "done",
-      title: fb.open
+      state: fb.open ? (feedbackStopped ? "attention" : "info") : phase === "review" && fb.total === 0 ? "todo" : "done",
+      title: fb.open && feedbackStopped
+        ? (fb.open === 1 ? t("build.step.chip.feedbackWaitsOne", "1 piece of feedback on milestone {number} nobody is working on now", { number })
+          : t("build.step.chip.feedbackWaitsMany", "{count} pieces of feedback on milestone {number} nobody is working on now", { count: fb.open, number }))
+        : fb.open
         ? (fb.open === 1 ? t("build.step.chip.feedbackOpenOne", "1 piece of feedback on milestone {number} the team is working on", { number })
           : t("build.step.chip.feedbackOpenMany", "{count} pieces of feedback on milestone {number} the team is working on", { count: fb.open, number }))
         : fb.total ? (fb.total === 1 ? t("build.step.chip.feedbackDoneOne", "Your feedback on milestone {number} is done", { number })
@@ -686,6 +742,6 @@ export function buildStep<M extends StepMilestone>(input: BuildStepInput<M>): Bu
 
   return {
     phase, current, status, tone, primary, chips: shownChips.slice(0, 6), agent, stopReason, tickets, currentTickets, accepted, built, alsoStart,
-    feedback: fb, updating, previewOnly, change: about ? { ...about, live: chLive, line: changeLine(about, chLive, status) } : null,
+    feedback: fb, updating, feedbackStopped, previewOnly, change: about ? { ...about, live: chLive, line: changeLine(about, chLive, status) } : null,
   };
 }

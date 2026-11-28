@@ -65,10 +65,80 @@ describe("Build step", () => {
     expect(opened.primary).toMatchObject({ kind: "accept", label: "Review and accept milestone 1", disabled: false, reason: null });
     // someone without build rights keeps the preview as the primary
     expect(step({ ...base, previewOpened: () => true, canAccept: false }).primary.kind).toBe("preview");
-    // open feedback blocks the acceptance
-    const fb = step({ ...base, previewOpened: () => true, feedback: () => ({ open: 1, total: 1 }) });
-    expect(fb.primary).toMatchObject({ kind: "wait", disabled: true });
+    // open feedback blocks the acceptance (the team takes it after the build of milestone 2 that runs now)
+    const fb = step({ ...base, previewOpened: () => true, feedback: () => ({ open: 1, total: 1 }), jobs: [job("build.run", "running", { milestoneId: "m2" })] });
+    expect(fb.primary).toMatchObject({ kind: "wait", disabled: true, reason: "The team works on your feedback once the build running now is done." });
+    expect(fb.feedbackStopped).toBe(false);
     expect(fb.chips.find((c) => c.id === "feedback")).toMatchObject({ value: "1 open" });
+  });
+
+  describe("a feedback round that stopped (Ludo Star: the build for the feedback failed)", () => {
+    const failed = (message: string | null, errorCode: string | null = null, status: EngineJob["status"] = "failed"): EngineJob =>
+      ({ ...job("build.run", status, { milestoneId: "m1", feedback: true }), message, errorCode, createdAt: "2026-10-27T08:00:00.000Z" });
+    const base = {
+      milestones: ms(["preview-ready", "planned"]), tickets: [...tk("m1", ["done", "planned"]), ...tk("m2", ["planned"])], previewOpened: () => true,
+      previewOf: (id: string) => (id === "m1" ? preview("0.1.0") : null), feedback: (id: string) => (id === "m1" ? { open: 1, total: 1 } : { open: 0, total: 0 }),
+      gate: { milestone: { id: "m2" }, enabled: true, reason: null },
+    };
+    const builtFirst = job("build.run", "succeeded", { milestoneId: "m1" });
+
+    it("offers to work in the feedback again, with the reason, and never says the team is working on it", () => {
+      const s = step({ ...base, jobs: [builtFirst, failed("The build ran out of time.")] });
+      expect(s.phase).toBe("review");
+      expect(s.feedbackStopped).toBe(true);
+      expect(s.status).toBe("The work on your feedback for milestone 1 stopped");
+      expect(s.tone).toBe("attention");
+      expect(s.primary).toMatchObject({ kind: "start", label: "Work in your feedback again", milestoneId: "m1", disabled: false, reason: null });
+      expect(s.primary.signIn).toBeUndefined();
+      expect(s.stopReason).toBe("The build ran out of time.");
+      expect(s.agent).toBeNull();
+      const chip = s.chips.find((c) => c.id === "feedback")!;
+      expect(chip).toMatchObject({ value: "1 open", state: "attention" });
+      expect(chip.title).toBe("1 piece of feedback on milestone 1 nobody is working on now");
+      expect(JSON.stringify(s)).not.toMatch(/still working/);
+    });
+
+    it("a cancelled round says so; someone without build rights sees why it can't be started", () => {
+      const s = step({ ...base, jobs: [builtFirst, failed(null, null, "cancelled")], canRun: false });
+      expect(s.stopReason).toBe("The round on your feedback was cancelled.");
+      expect(s.primary).toMatchObject({ kind: "start", disabled: true, reason: "Your role can't start builds; the project team starts them." });
+    });
+
+    it("open feedback nobody picked up (no round queued) waits for the team and can be started", () => {
+      const s = step({ ...base, jobs: [builtFirst] });
+      expect(s.status).toBe("Your feedback for milestone 1 waits for the development team");
+      expect(s.primary).toMatchObject({ kind: "start", label: "Work in your feedback again", milestoneId: "m1" });
+      expect(s.stopReason).toBeNull();
+    });
+
+    it("stopped on the engine's grant: the sign-in comes first, then the round again", () => {
+      for (const j of [failed("Sign in again so the team can keep building."), failed("It stopped.", "blocks_os.grant_expired")]) {
+        const s = step({ ...base, jobs: [builtFirst, j] });
+        expect(s.primary).toMatchObject({ kind: "start", label: "Sign in again and work in your feedback", milestoneId: "m1", signIn: true });
+      }
+    });
+
+    it("while the round runs again, the team works on it (no start)", () => {
+      const s = step({ ...base, jobs: [builtFirst, failed("x"), { ...job("build.run", "running", { milestoneId: "m1", feedback: true }), id: "again", createdAt: "2026-10-28T08:00:00.000Z" }] });
+      expect(s.feedbackStopped).toBe(false);
+      expect(s.phase).toBe("building");
+      expect(s.primary.kind).toBe("watch");
+    });
+  });
+
+  it("a milestone build that stopped on the engine's grant: Sign in again and start it", () => {
+    const s = step({
+      milestones: ms(["building", "planned"]), tickets: tk("m1", ["planned"]), gate: { milestone: { id: "m1" }, enabled: true, reason: null },
+      jobs: [{ ...job("build.run", "failed", { milestoneId: "m1" }), message: "Sign in again so the team can keep building.", errorCode: "blocks_os.grant_expired" }],
+    });
+    expect(s.phase).toBe("stopped");
+    expect(s.primary).toMatchObject({ kind: "start", label: "Sign in again and start milestone 1", signIn: true });
+    const plain = step({
+      milestones: ms(["building", "planned"]), tickets: tk("m1", ["planned"]), gate: { milestone: { id: "m1" }, enabled: true, reason: null },
+      jobs: [{ ...job("build.run", "failed", { milestoneId: "m1" }), message: "The tests failed." }],
+    });
+    expect(plain.primary).toMatchObject({ kind: "start", label: "Start milestone 1 again" });
+    expect(plain.primary.signIn).toBeUndefined();
   });
 
   it("feedback being built: the team works on your feedback; the milestone reads as being updated", () => {

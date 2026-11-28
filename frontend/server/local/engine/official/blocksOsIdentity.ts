@@ -48,6 +48,7 @@ import { decryptGrant, encryptGrant, isGrantKey } from "../../../../functions/_l
 import { normaliseDomain, type BlocksOsClient } from "../../../blocks/blocksOs/client.ts";
 import { blocksOsEnv } from "../../../blocks/blocksOs/runtime.ts";
 import { JobFailure } from "../run.ts";
+import type { AccessMode } from "./productAccess.ts";
 
 type Row = Record<string, unknown>;
 type Env = Record<string, string | undefined>;
@@ -81,8 +82,10 @@ export interface BlocksOsProductIdentity {
   serviceRole: string;
   /** SECRET: SESSION_SECRET (encrypts the app's session cookie). */
   sessionSecret: string;
-  /** What the hosted login page offers now (applyBlocksOsSignIn). */
+  /** What the hosted login page offers now (applyBlocksOsSignIn); none for a public product. */
   signIn?: SignInOutcome;
+  /** Who may use the product: "public" has no login client (oidcClientId "") and no sign-up. */
+  access?: AccessMode;
 }
 
 /** What the engine keeps (no secret in the clear: `sealed` holds them). */
@@ -272,6 +275,10 @@ export interface EnsureIdentityOptions {
   /** Who may sign in on the hosted login page (applyBlocksOsSignIn); default: email + password sign-up on, Google and
    *  Microsoft on where the project has them registered. */
   signIn?: SignInWanted;
+  /** Who may use the product (productAccess.ts accessModeOf). "public": no OIDC login switched on, no login client, no
+   *  sign-up (the answer's oidcClientId is ""); the service identity and the session secret the server needs stay.
+   *  Default "accounts" (today's behaviour). */
+  access?: AccessMode;
   log?: (line: string) => void;
   /** Tests. */
   now?: () => number;
@@ -475,6 +482,7 @@ export async function ensureBlocksOsProductIdentity(o: EnsureIdentityOptions): P
   const { client, projectId } = o;
   const tenantId = client.tenantId;
   const label = `blocks os identity ${o.name}`;
+  const publicProduct = o.access === "public";
   const serviceRole = text(o.serviceRole) || `${o.name}-service`;
   if (!ROLE_RE.test(serviceRole)) throw fail("The product's service role name is not valid. Ask the engine team to correct it, then start it again.", "blocks_os.identity_role");
   const aad = identityAad(projectId, tenantId);
@@ -526,66 +534,71 @@ export async function ensureBlocksOsProductIdentity(o: EnsureIdentityOptions): P
   const appDomain = cur.appDomain;
   if (!/^https:\/\//.test(appDomain) || !/^https:\/\//.test(cur.apiBaseUrl)) throw fail(SETUP_FAILED, "blocks_os.identity_domain");
 
-  // 2. OIDC login on the project (the hosted login and its activation pages)
-  const config = await call("iam", "GET", "/auth/config");
-  if (!ok(config)) throw refused("reading the sign-in settings", config, "blocks_os.identity_config");
-  const conf = rec(config.json);
-  if (field(conf, "isOidcEnabled") !== true) {
-    const merged: Row = Object.fromEntries(Object.entries(conf).filter(([, v]) => v !== null && v !== undefined));
-    const r = await call("iam", "POST", "/auth/config", { ...merged, isOidcEnabled: true, accountActivationPath: OIDC_ACTIVATION_PATH });
-    if (!ok(r)) throw refused("turning on OIDC login", r, "blocks_os.identity_config");
-    log(`${label}: OIDC login turned on`);
-  }
-
-  // 3. the app's public login client
-  const redirects = [`${appDomain}/login/callback`, ...(o.localRedirectUris ?? LOCAL_REDIRECTS)];
-  let login: Row | null = null;
-  if (cur.oidcClientId) {
-    const r = await call("iam", "GET", `/oidc-clients/${encodeURIComponent(cur.oidcClientId)}`);
-    login = ok(r) ? oidcClientIn(r.json) : null;
-    if (!login && r.status !== 404 && r.status !== 400) throw refused("reading the login client", r, "blocks_os.identity_login_client");
-    if (login && !isPublic(login)) login = null;
-  }
-  if (!login) {
-    const r = await call("iam", "GET", "/oidc-clients");
-    if (!ok(r)) throw refused("listing the login clients", r, "blocks_os.identity_login_client");
-    const rows = oidcClientsIn(r.json).filter(isPublic);
-    login = rows.find((c) => strings(field(c, "redirectUris")).some((u) => same(u, redirects[0]!)))
-      ?? rows.find((c) => same(text(field(c, "clientName")) || text(field(c, "clientDisplayName")), `${o.name}-web`))
-      ?? null;
-  }
-  if (login) {
-    cur.oidcClientId = clientIdOf(login);
-    const change = loginClientChange(login, redirects, discovery);
-    if (Object.keys(change).length) {
-      const r = await call("iam", "POST", "/oidc-clients", { ...carryOidcClient(login), itemId: cur.oidcClientId, ...change });
-      if (!ok(r)) throw refused("updating the login client", r, "blocks_os.identity_login_client");
-      log(`${label}: login client updated (${Object.keys(change).join(", ")})`);
-    }
+  // 2.-3. a public product (productAccess.ts): no hosted login, no login client, no sign-up (step 5)
+  if (publicProduct) {
+    log(`${label}: a public product: no sign-in, no login client, no sign-up`);
   } else {
-    const r = await call("iam", "POST", "/oidc-clients", {
-      clientDisplayName: `${o.name}-web`,
-      clientType: "public",
-      redirectUris: redirects,
-      postLogoutRedirectUris: [],
-      allowedScopes: SCOPES,
-      allowedResponseTypes: ["code"],
-      requirePkce: true,
-      requireConsent: false,
-      isAutoRedirect: true,
-      isActive: true,
-      useTokensCookie: false,
-      registerAsIdentityProvider: true,
-      externalDiscoveryEndpoint: discovery,
-      isDeviceFlowClient: false,
-    });
-    const id = ok(r) ? text(field(body(r.json), "itemId")) : "";
-    if (!id) throw refused("creating the login client", r, "blocks_os.identity_login_client");
-    cur.oidcClientId = id;
-    log(`${label}: login client created`);
+    // 2. OIDC login on the project (the hosted login and its activation pages)
+    const config = await call("iam", "GET", "/auth/config");
+    if (!ok(config)) throw refused("reading the sign-in settings", config, "blocks_os.identity_config");
+    const conf = rec(config.json);
+    if (field(conf, "isOidcEnabled") !== true) {
+      const merged: Row = Object.fromEntries(Object.entries(conf).filter(([, v]) => v !== null && v !== undefined));
+      const r = await call("iam", "POST", "/auth/config", { ...merged, isOidcEnabled: true, accountActivationPath: OIDC_ACTIVATION_PATH });
+      if (!ok(r)) throw refused("turning on OIDC login", r, "blocks_os.identity_config");
+      log(`${label}: OIDC login turned on`);
+    }
+
+    // 3. the app's public login client
+    const redirects = [`${appDomain}/login/callback`, ...(o.localRedirectUris ?? LOCAL_REDIRECTS)];
+    let login: Row | null = null;
+    if (cur.oidcClientId) {
+      const r = await call("iam", "GET", `/oidc-clients/${encodeURIComponent(cur.oidcClientId)}`);
+      login = ok(r) ? oidcClientIn(r.json) : null;
+      if (!login && r.status !== 404 && r.status !== 400) throw refused("reading the login client", r, "blocks_os.identity_login_client");
+      if (login && !isPublic(login)) login = null;
+    }
+    if (!login) {
+      const r = await call("iam", "GET", "/oidc-clients");
+      if (!ok(r)) throw refused("listing the login clients", r, "blocks_os.identity_login_client");
+      const rows = oidcClientsIn(r.json).filter(isPublic);
+      login = rows.find((c) => strings(field(c, "redirectUris")).some((u) => same(u, redirects[0]!)))
+        ?? rows.find((c) => same(text(field(c, "clientName")) || text(field(c, "clientDisplayName")), `${o.name}-web`))
+        ?? null;
+    }
+    if (login) {
+      cur.oidcClientId = clientIdOf(login);
+      const change = loginClientChange(login, redirects, discovery);
+      if (Object.keys(change).length) {
+        const r = await call("iam", "POST", "/oidc-clients", { ...carryOidcClient(login), itemId: cur.oidcClientId, ...change });
+        if (!ok(r)) throw refused("updating the login client", r, "blocks_os.identity_login_client");
+        log(`${label}: login client updated (${Object.keys(change).join(", ")})`);
+      }
+    } else {
+      const r = await call("iam", "POST", "/oidc-clients", {
+        clientDisplayName: `${o.name}-web`,
+        clientType: "public",
+        redirectUris: redirects,
+        postLogoutRedirectUris: [],
+        allowedScopes: SCOPES,
+        allowedResponseTypes: ["code"],
+        requirePkce: true,
+        requireConsent: false,
+        isAutoRedirect: true,
+        isActive: true,
+        useTokensCookie: false,
+        registerAsIdentityProvider: true,
+        externalDiscoveryEndpoint: discovery,
+        isDeviceFlowClient: false,
+      });
+      const id = ok(r) ? text(field(body(r.json), "itemId")) : "";
+      if (!id) throw refused("creating the login client", r, "blocks_os.identity_login_client");
+      cur.oidcClientId = id;
+      log(`${label}: login client created`);
+    }
+    if (!cur.oidcClientId) throw fail(SETUP_FAILED, "blocks_os.identity_login_client");
+    save();
   }
-  if (!cur.oidcClientId) throw fail(SETUP_FAILED, "blocks_os.identity_login_client");
-  save();
 
   // 4. the server's service identity, carrying the service role
   const ensureRole = (): Promise<void> =>
@@ -642,7 +655,7 @@ export async function ensureBlocksOsProductIdentity(o: EnsureIdentityOptions): P
   }
 
   // 5. who may get in on the hosted login page: sign-up with the product's user role, Google / Microsoft where registered
-  const signIn = await applyBlocksOsSignIn(client, { name: o.name, ...(o.signIn ? { signIn: o.signIn } : {}), log });
+  const signIn = publicProduct ? undefined : await applyBlocksOsSignIn(client, { name: o.name, ...(o.signIn ? { signIn: o.signIn } : {}), log });
 
   // 6. the session secret: made once, kept
   if (secrets.sessionSecret.length < 32) secrets = { ...secrets, sessionSecret: newSecret() };
@@ -653,12 +666,13 @@ export async function ensureBlocksOsProductIdentity(o: EnsureIdentityOptions): P
     appDomain,
     apiBaseUrl: cur.apiBaseUrl,
     oidcUrl,
-    oidcClientId: cur.oidcClientId,
+    oidcClientId: publicProduct ? "" : cur.oidcClientId,
     oidcScope: SCOPES.join(" "),
     serviceClientId: cur.serviceClientId,
     serviceClientSecret: secrets.serviceClientSecret,
     serviceRole,
     sessionSecret: secrets.sessionSecret,
-    signIn,
+    ...(signIn ? { signIn } : {}),
+    access: publicProduct ? "public" : "accounts",
   };
 }

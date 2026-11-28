@@ -25,6 +25,7 @@ export const DELIVERY_MESSAGES: Readonly<Record<string, string>> = {
   "delivery.build.notNext": "Build the milestones in order.",
   "delivery.build.noTickets": "The board for this milestone isn't planned yet.",
   "delivery.build.active": "Another build is running for this project.",
+  "delivery.build.noOpenFeedback": "This milestone has no open feedback to work in.",
   "delivery.approvals.pending": "An approval request is already open for this environment.",
   "delivery.approvals.stepDecided": "This step was decided meanwhile. Reload to see the decision.",
   "delivery.approvals.commentRequired": "Add a comment to explain the rejection.",
@@ -257,6 +258,9 @@ export const useTicketMove = (ctx: DeliveryContext) =>
 export function buildStartText(data: unknown): string {
   const d = data && typeof data === "object" ? (data as { kind?: unknown; existing?: unknown }) : {};
   const preview = d.kind === "preview.deploy";
+  if ((d as { feedback?: unknown }).feedback === true) {
+    return d.existing === true ? "The team is already working on your feedback." : "Your feedback round was requested again. The development team picks it up in a moment.";
+  }
   if (d.existing === true) return preview ? "The preview of this milestone is already going online." : "The build of this milestone is already running.";
   return preview ? "The preview was requested. The development team puts it online in a moment." : "The build was requested. The development team picks it up in a moment.";
 }
