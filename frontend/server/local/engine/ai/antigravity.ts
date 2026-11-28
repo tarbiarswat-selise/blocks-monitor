@@ -42,6 +42,7 @@ export const antigravityMakeRunner: AiRunner = async (req) => {
 /** The engine's Antigravity answer: delegates Make sessions to antigravityMakeRunner, rejects pictures; otherwise one structured headless call. */
 export const antigravityRunner: AiRunner = async (req) => {
   if (req.makeSession) return antigravityMakeRunner(req);
+  if (req.readSession) throw new Error("the Antigravity runner has no read-only file session");
   const images = (req.images ?? []).filter((i) => (AI_IMAGE_TYPES as readonly string[]).includes(i.mimeType) && i.data.length > 0);
   if (images.length) throw new Error("The Antigravity CLI reads text in headless runs only; this ask carried pictures, so nothing was sent.");
   const model = process.env.MADP_AGENT_MODEL?.trim() || process.env.MF_ENGINE_AI_MODEL?.trim() || undefined;

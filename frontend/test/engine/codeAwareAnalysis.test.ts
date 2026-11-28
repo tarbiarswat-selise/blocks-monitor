@@ -361,7 +361,7 @@ describe("the product's code on the host", () => {
     fs.mkdirSync(path.join(odd, "odd-api"), { recursive: true });
     fs.writeFileSync(path.join(odd, "odd.yml"), "project: odd\nagent_rules:\n- Keep it.\nrepos:\n  api:\n    role: api\n");
     const code = (await productCode(odd, { name: "odd" }))!;
-    expect(code.repos).toEqual([{ key: "api", role: "api", entries: null }]);
+    expect(code.repos).toEqual([{ key: "api", role: "api", dir: path.join(odd, "odd-api"), entries: null }]);
     expect(code.agentRules).toEqual(["Keep it."]);
     expect(code.map).toContain("(file map unavailable");
   });

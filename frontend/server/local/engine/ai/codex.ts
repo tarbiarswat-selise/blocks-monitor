@@ -101,6 +101,7 @@ export const codexMakeRunner: AiRunner = async (req) => {
 export const codexTextRunner: AiRunner = async (req) => {
   if (req.signal?.aborted) throw new Error("cancelled");
   if (req.makeSession) throw new Error("This codex call runs tool-free in a disposable directory; use the Make runner for a Figma Make session.");
+  if (req.readSession) throw new Error("the Codex runner has no read-only file session");
   const base = path.join(os.tmpdir(), "opencode");
   fs.mkdirSync(base, { recursive: true });
   const directory = fs.mkdtempSync(path.join(base, "codex-text-"));

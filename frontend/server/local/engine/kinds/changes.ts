@@ -12,6 +12,9 @@
 // official/app.ts) is analysed against its code as well: the ask carries its repositories, the owner's standing rules
 // and a FILE MAP (official/fileMap.ts), and the analysis names the files and folders it expects to touch (codeAreas).
 // Reading the code is read-only (git ls-files and line counts); a product without it is analysed exactly as before.
+// With the clones on this host, the analysis first runs as a read-only Claude session that opens the code and the
+// project's research library (changes/agentic.ts: Read, Grep and Glob only, a turn and time cap); when that session
+// fails, times out or answers something unusable, it falls back to the single call above, and the log says why.
 //
 // A product without a Factory scope (an existing product attached as it is live) is analysed against what it does today,
 // and a new feature on it is planned as a feature delivery (route "feature": tickets in increments, the parts it changes,
@@ -24,13 +27,14 @@ import { num, str } from "../context.ts";
 import { JobFailure, JobGone, type JobRun, type KindResult, type KindWriter } from "../run.ts";
 import { aiEnabled, aiJson } from "../ai/index.ts";
 import { projectMaterial } from "../ai/material.ts";
-import { contextOf } from "../../../engine-context/hooks.ts";
+import { contextDir, contextOf } from "../../../engine-context/hooks.ts";
 import { acceptAnalysis, analysisPrompt, analysisSchema, changeNames, hasFactoryScope, questionSlots } from "./changes/ai.ts";
 import { ATTACHMENT_OWNERS, attachmentRows, attachmentsOf, type AttachedFile } from "../ai/attachments.ts";
 import { groupedFiles, oneLine, questionIdOf, type FileGroup } from "../ai/attachedGroups.ts";
 import { appDir, appName } from "../official/app.ts";
 import { refreshStreamsAdvice } from "../official/streamsAdvice.ts";
 import { productCode, type ProductCode } from "../official/fileMap.ts";
+import { AGENTIC_ROLE, RESEARCH_INDEX_MAX, agenticInstructions, agenticPlan, relativeCodeAreas } from "./changes/agentic.ts";
 
 /** The product's code on this host (its official-engine registry and the repositories it names), or null when the
  *  product has none here. Never fails the analysis. */
@@ -89,7 +93,8 @@ async function changeAnalyse(run: JobRun): Promise<KindResult> {
     await run.step(5, refine ? `Updating the analysis of ${code} with the answers.` : `Analysing ${code}: ${str(cr.Title) || "the change"}.`);
     if (!aiEnabled()) return await fail("The change analysis needs Claude, which is switched off on this engine.", "AI off");
     const ctx = await contextOf(run);
-    const material = await projectMaterial(run, { budget: 5000, contextBudget: 3000 });
+    // the shared files as the research index (folder, size, what each says), so the analysis knows what research exists
+    const material = await projectMaterial(run, { budget: 5000, contextBudget: 3000, fileIndex: RESEARCH_INDEX_MAX });
     await run.step(20, `Reading the scope, screens and earlier decisions for ${code}.`);
     const names = changeNames(run.p);
     // no locked scope (an existing product attached as it is live): a new feature is built on the product as it is
@@ -107,7 +112,7 @@ async function changeAnalyse(run: JobRun): Promise<KindResult> {
       await run.step(30, `Analysing ${code} against the product's code (${source.repos.length === 1 ? "1 repository" : `${source.repos.length} repositories`}).`);
       run.log(`change.analyse ${code}: the product's code: ${source.repos.map((r) => `${r.key} ${r.entries ? `${r.entries.length} files` : "not listed"}`).join(", ")}; file map ${source.map.length} characters`);
     }
-    const analysis = await aiJson<ChangeAnalysis>(run, {
+    const ask = {
       task: refine ? "change analysis (answers)" : "change analysis",
       role: existing
         ? `You are the product manager of ${run.p.name}, an existing product that is live: you analyse every change request before the team builds it, against what the product does today${source ? " (its code)" : ""} and what the client told us, and you plan a new feature as increments built on the existing product.`
@@ -115,11 +120,34 @@ async function changeAnalyse(run: JobRun): Promise<KindResult> {
       prompt: `${analysisPrompt({ p: run.p, cr, material: material.text, prior: priorForAsk, refine, code: source, existing })}${filesText ? `\n\n${filesText}` : ""}`,
       ...(attached.images.length ? { images: attached.images } : {}),
       schema: analysisSchema(names, slots, source, existing),
-      accept: (raw) => acceptAnalysis(raw, { names, prior: priorForAsk, contextVersion: ctx.version, code: source, existing }),
+      accept: (raw: unknown) => acceptAnalysis(raw, { names, prior: priorForAsk, contextVersion: ctx.version, code: source, existing }),
       timeoutMs: source ? (existing ? 240_000 : 180_000) : 120_000,
-      // its own failure path (below) puts the change request back and says so; nothing built in is written
+      // every call answers null without a usable answer: the read-only session falls back to the single call, and the
+      // single call's own failure path (below) puts the change request back and says so; nothing built in is written
       orNull: true,
-    });
+    };
+    // with the clones on this host: the read-only session that reads the code and the research first
+    let analysis: ChangeAnalysis | null = null;
+    const agentic = agenticPlan({ code: source, kbDir: contextDir(run), files: ctx.sections.sources.files });
+    if (agentic.plan) {
+      const plan = agentic.plan;
+      await run.step(35, `Reading the product's code${plan.research ? " and the project's research" : ""} for ${code}.`);
+      run.log(`change.analyse ${code}: reading with read-only tools: ${plan.repos.map((r) => r.key).join(", ")}${plan.research ? `, research library (${plan.research.documents.length === 1 ? "1 document" : `${plan.research.documents.length} documents`})` : ""}; at most ${plan.session.maxTurns} turns and ${Math.round(plan.timeoutMs / 1000)} s`);
+      analysis = await aiJson<ChangeAnalysis>(run, {
+        ...ask,
+        task: `${ask.task}, reading the code`,
+        role: `${ask.role} ${AGENTIC_ROLE}`,
+        prompt: `${agenticInstructions(plan, slots)}\n${ask.prompt}`,
+        accept: (raw) => ask.accept(relativeCodeAreas(raw, plan.repos)),
+        session: plan.session,
+        timeoutMs: plan.timeoutMs,
+        fallback: "the single-call analysis",
+      });
+      if (!analysis) await run.step(60, `Analysing ${code} from the list of the product's files instead.`);
+    } else if (source) {
+      run.log(`change.analyse ${code}: single-call analysis (${agentic.why})`);
+    }
+    analysis ??= await aiJson<ChangeAnalysis>(run, ask);
     if (!analysis) return await fail(ANALYSIS_FAILED, "no usable answer after one retry");
     const next = statusAfterAnalysis(analysis);
     await run.step(90, `${code}: analysis ready.`);

@@ -13,14 +13,19 @@
 //                      (VITEST, which install a stub runner with setAiRunner() when they test this path). The Blocks
 //                      engine worker requires the AI (requireAi): there an AI that is off fails the job too.
 //   MF_ENGINE_AI_TIMEOUT_MS   per call (default 75000)
+//
+// A task with a read-only session (AiTask.session: the change analysis reading the product's code and research) runs
+// with its own time cap (not MF_ENGINE_AI_TIMEOUT_MS), is tried a second time only when the session answered something
+// unusable (never after a timeout or a failed run) and only within that same time cap, and names what the step falls
+// back to (`fallback`).
 import { CAPACITY_CODE, isCapacityError } from "../../../api/extraction/claudeCapacity.ts";
 import { JobFailure, JobGone, type JobRun } from "../run.ts";
-import { claudeRunner, type AiImage, type AiRunner } from "./claude.ts";
+import { claudeRunner, type AiImage, type AiRunner, type ReadSession } from "./claude.ts";
 import { codexTextRunner } from "./codex.ts";
 import { antigravityRunner } from "./antigravity.ts";
 import { makeRunnerProvider } from "./makeRunner.ts";
 
-export type { AiImage, AiRequest, AiRunner } from "./claude.ts";
+export type { AiImage, AiRequest, AiRunner, ReadSession } from "./claude.ts";
 
 let override: AiRunner | null = null;
 /** Set by the Blocks engine worker: the AI must answer; an AI that is off never lets a built-in plan through. Kept on
@@ -68,6 +73,13 @@ export function engineRunner(env: NodeJS.ProcessEnv = process.env): AiRunner {
   }
 }
 
+/** True when the runner that would answer can run a read-only session over files (the Claude CLI; an installed test
+ *  runner counts, the tests decide what it does with the session). */
+export function aiReadsFiles(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (override) return true;
+  return engineRunner(env) === claudeRunner;
+}
+
 /** Installs a runner instead of the Claude CLI (tests); null restores the CLI. */
 export function setAiRunner(r: AiRunner | null): void {
   override = r;
@@ -111,9 +123,18 @@ export interface AiTask<T> {
   /** Answer null instead of failing the job when there is no usable answer: only for a caller whose own fallback
    *  invents nothing (it writes nothing, or only what it derives from real records). */
   orNull?: boolean;
+  /** A read-only session over these folders (claude.ts ReadSession). timeoutMs is then its whole time cap, used as
+   *  given; the second try only follows an unusable answer and only within that cap. */
+  session?: ReadSession;
+  /** What the step falls back to without an answer, for the log (default "the built-in text"). */
+  fallback?: string;
 }
 
+/** A session's second try needs at least this much of its time cap left. */
+const SESSION_RETRY_MIN_MS = 60_000;
+
 function timeoutOf(t: AiTask<unknown>): number {
+  if (t.session && t.timeoutMs) return t.timeoutMs;
   const env = Number(process.env.MF_ENGINE_AI_TIMEOUT_MS);
   const base = Number.isFinite(env) && env >= 5_000 ? env : 75_000;
   return Math.min(t.timeoutMs ?? base, base);
@@ -145,11 +166,22 @@ export async function aiJson<T>(run: JobRun, t: AiTask<T>): Promise<T | null> {
     if (Number.isFinite(at) && at > 0) run.step(at).catch((e) => { if (e instanceof JobGone) ac.abort(); });
   }, 20_000);
   let reason = "";
+  const deadline = Date.now() + timeoutOf(t);
   try {
     for (let attempt = 1; attempt <= 2; attempt++) {
       const started = Date.now();
+      // a session's second try gets what is left of its time cap
+      const timeoutMs = t.session ? deadline - started : timeoutOf(t);
+      if (t.session && attempt > 1 && timeoutMs < SESSION_RETRY_MIN_MS) {
+        reason += "; no time left for a second try";
+        break;
+      }
       try {
-        const raw = await runner({ system: `${t.role} ${SYSTEM_BASE}`, prompt: t.prompt, schema: t.schema, timeoutMs: timeoutOf(t), signal: ac.signal, log: (l) => run.log(l), ...(t.images?.length ? { images: t.images } : {}) });
+        const raw = await runner({
+          system: `${t.role} ${SYSTEM_BASE}`, prompt: t.prompt, schema: t.schema, timeoutMs, signal: ac.signal, log: (l) => run.log(l),
+          ...(t.images?.length ? { images: t.images } : {}),
+          ...(t.session ? { readSession: t.session } : {}),
+        });
         run.check();
         let value: T | null = null;
         try {
@@ -177,6 +209,8 @@ export async function aiJson<T>(run: JobRun, t: AiTask<T>): Promise<T | null> {
           downUntil = Date.now() + DOWN_MS;
           break;
         }
+        // a session that timed out or failed is not run again: the step falls back at once
+        if (t.session) break;
       }
       if (attempt === 1) run.log(`AI ${t.task}: retrying once (${reason})`);
     }
@@ -185,7 +219,7 @@ export async function aiJson<T>(run: JobRun, t: AiTask<T>): Promise<T | null> {
     run.signal.removeEventListener("abort", stop);
   }
   if (t.orNull) {
-    run.log(`AI ${t.task}: no usable answer (${reason})`);
+    run.log(t.fallback ? `AI ${t.task}: FALLBACK to ${t.fallback} (${reason})` : `AI ${t.task}: no usable answer (${reason})`);
     return null;
   }
   run.log(`AI ${t.task}: stopped, no usable answer (${reason}); nothing built in is written`);

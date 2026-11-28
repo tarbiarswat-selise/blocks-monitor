@@ -6,6 +6,10 @@
 // files and answers carry a tag ([N1], [F1], [A1]) so an answer can say where a point came from.
 // The records shown are noted for the job's trace. Kept short on purpose: every character is a token of the owner's
 // subscription.
+//
+// With `fileIndex` (the change analysis), the shared files whose text is not quoted are listed as the project's research
+// index instead of by name alone: each with its folder, size and what the reading found in one line, at most that many
+// lines, so the analysis knows what research there is (and, with its read-only session, where to look).
 import fs from "node:fs";
 import path from "node:path";
 import type { Row } from "../../../../functions/_lib/gateway";
@@ -134,6 +138,41 @@ export interface MaterialOptions {
   fileMax?: number;
   /** Characters of the context digest of the job's kind (default 2500; 0 leaves it out). */
   contextBudget?: number;
+  /** List the ready files as a research index (folder, size, what the reading found), at most this many lines. */
+  fileIndex?: number;
+}
+
+/** "12 KB", "1.4 MB" (pure). */
+export function sizeText(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+/** The folder path of a shared file ("Research/Tax"), from its DocFolder rows, or "" (at most 4 levels). */
+function folderOf(run: JobRun, fileRef: string): string {
+  try {
+    const file = run.p.row("DocFile", idOf(fileRef));
+    const names: string[] = [];
+    let id = str(file?.FolderId);
+    for (let depth = 0; id && depth < 4; depth++) {
+      const folder = run.p.row("DocFolder", id);
+      if (!folder || folder.IsDeleted === true) break;
+      if (str(folder.Name).trim()) names.unshift(str(folder.Name).trim());
+      id = str(folder.ParentId);
+    }
+    return names.join("/");
+  } catch {
+    return "";
+  }
+}
+
+/** One line of the research index: the tag, the folder and name, the size and what the reading found (pure). */
+export function indexLine(tag: string, f: { name: string; sizeBytes: number; extraction: FileItem["extraction"] }, folder: string): string {
+  const size = sizeText(f.sizeBytes);
+  const gist = f.extraction?.summary ? clipText(fold(f.extraction.summary).replace(/\s+/g, " "), 160) : "";
+  return `[${tag}] File "${folder ? `${folder}/` : ""}${f.name}"${size ? ` (${size})` : ""}${gist ? `: ${gist}` : ""}`;
 }
 
 export async function projectMaterial(run: JobRun, o: MaterialOptions = {}): Promise<Material> {
@@ -202,17 +241,37 @@ export async function projectMaterial(run: JobRun, o: MaterialOptions = {}): Pro
     out.push(`[${tag}] Note "${n.title || "untitled"}"${body ? `:\n${body}` : ""}`);
   });
   const files = ctx.sections.sources.files.filter((f) => f.ready && (!o.fileIds?.length || o.fileIds.includes(idOf(f.ref))));
+  const indexMax = o.fileIndex && o.fileIndex > 0 ? Math.floor(o.fileIndex) : 0;
+  const index: string[] = [];
+  let unlisted = 0;
   for (const [i, f] of files.entries()) {
     const tag = `F${i + 1}`;
     sources.set(tag, { type: "doc-file", id: idOf(f.ref), by: f.by, name: f.name });
-    used.push(f.ref);
     let body = "";
     if (o.files && budget > 400 && i < 4) {
       const raw = extractedText(kb, f) || (await fileText(run, { Name: f.name, Mime: f.mime, StorageObjectId: f.storageObjectId }));
       body = clipKeeping(fold(raw), Math.min(o.fileMax ?? 3500, budget));
       budget -= body.length;
     }
+    if (indexMax && !body) {
+      if (index.length >= indexMax) {
+        unlisted += 1;
+        continue;
+      }
+      used.push(f.ref);
+      index.push(indexLine(tag, f, folderOf(run, f.ref)));
+      continue;
+    }
+    used.push(f.ref);
     out.push(`[${tag}] File "${f.name}"${body ? `:\n${body}` : ""}`);
+  }
+  if (index.length) {
+    const all = index.length + unlisted;
+    out.push([
+      `The project's research index (the documents the client shared, ${all === 1 ? "1 file" : `${all} files`}; folder, name, size and what each says):`,
+      ...index,
+      ...(unlisted ? [`… and ${unlisted === 1 ? "1 more file" : `${unlisted} more files`} (not listed here)`] : []),
+    ].join("\n"));
   }
 
   const blocks = KIND_BLOCKS[run.kind] ?? [];

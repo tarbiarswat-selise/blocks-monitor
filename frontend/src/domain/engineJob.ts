@@ -311,7 +311,8 @@ export const JOB_MAX_RUN_MS: Readonly<Record<EngineJobKind, number>> = {
   "board.plan": 20 * 60_000,
   "build.run": 240 * 60_000,
   "change.build": 120 * 60_000,
-  "change.analyse": 15 * 60_000,
+  // the analysis may read the code and research for up to 10 minutes, then fall back to one call
+  "change.analyse": 25 * 60_000,
   "fix.analyse": 30 * 60_000,
   "preview.deploy": 30 * 60_000,
   "wiki.generate": 30 * 60_000,

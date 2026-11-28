@@ -718,6 +718,9 @@ export function readRegistry(file: string): Registry | null {
 
 export interface ProductRepo extends RepoMap {
   role: string;
+  /** The clone on this host (absolute): what the change analysis's read-only session reads. Never put into a prompt
+   *  that leaves the host's own CLI. */
+  dir?: string;
 }
 
 export interface ProductCode {
@@ -782,7 +785,7 @@ export async function productCode(madpDir: string, o?: { name?: string; maxChars
       name,
       description: registry.description,
       agentRules: registry.agentRules,
-      repos: found.map((r, k) => ({ key: r.key, role: r.role, entries: maps[k]!.entries })),
+      repos: found.map((r, k) => ({ key: r.key, role: r.role, dir: r.dir, entries: maps[k]!.entries })),
       map: renderRepoMaps(maps, o?.maxChars ?? FILE_MAP_MAX_CHARS),
     };
   } catch {
