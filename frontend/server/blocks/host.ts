@@ -32,6 +32,7 @@ import { createGithubStore } from "./githubStore.ts";
 import { githubTokenKey } from "./githubCrypto.ts";
 import { createPurgeWorker, type PurgeModuleLike } from "../fnHost/purgeWorker.ts";
 import { createEngineGrants } from "./engineGrant.ts";
+import { callbackAction, createGrantTickets, engineRedirectOf, grantReturnPath, grantReturnUrl, idpHostOf, type PendingGrant } from "./engineGrantSignIn.ts";
 import { BLOCKS_OS_SECRET_FIELDS } from "../../functions/_lib/blocksOsGrant.ts";
 
 type Next = (error?: unknown) => void;
@@ -231,6 +232,10 @@ export function createBlocksHost(o: {
     let claims: OidcClaims;
     try { claims = await oidc.verify(token); }
     catch (e) { if (e instanceof OidcRejected) throw new Error("oidc_rejected"); throw e; }
+    return oidcContext(claims, token);
+  };
+  /** The Factory caller of verified OIDC claims (web client or engine client). */
+  const oidcContext = async (claims: OidcClaims, token: string): Promise<FnContext> => {
     const p = await oidcProfile(claims, token);
     const isSuper = Boolean(p.email) && superAdminEmails.has(p.email.toLowerCase());
     // Without a Factory account the caller cannot own data (the Factory's RBAC is its IAM): refuse rather than half-work.
@@ -444,6 +449,17 @@ export function createBlocksHost(o: {
    *  app's client is used, and a later sign-in in the same browser can end the grant (the person signs in again). */
   const engineClientId = o.env.MF_BLOCKS_OS_ENGINE_CLIENT_ID || o.env.MF_BLOCKS_OS_CLIENT_ID || oidcClientId;
   if (!o.env.MF_BLOCKS_OS_ENGINE_CLIENT_ID && o.env.MF_BLOCKS_OS_GRANT_KEY) console.warn("[engine-grant] MF_BLOCKS_OS_ENGINE_CLIENT_ID is not set: engine grants share the web app's sign-in client and end at the next sign-in in that browser");
+  /** Where grant sign-ins come back to: the engine client's registered redirect (MF_BLOCKS_OS_ENGINE_REDIRECT_URI). On
+   *  another host than the app they go through a one-time ticket and that host (server/blocks/engineGrantSignIn.ts). */
+  const engineRedirect = engineRedirectOf(o.appOrigin, o.env.MF_BLOCKS_OS_ENGINE_REDIRECT_URI, (line) => console.warn(line));
+  const grantTickets = createGrantTickets();
+  /** Tokens of an engine-client sign-in name that client (azp), so they are verified against it. */
+  const engineOidc = oidc && engineClientId !== oidcClientId ? createOidc({
+    baseUrl: oidcBase, xBlocksKey: iamXBlocksKey, clientId: engineClientId, appOrigin: engineRedirect.origin,
+    audiences: listEnv(o.env.MF_OIDC_AUDIENCES), issuers: listEnv(o.env.MF_OIDC_ISSUER),
+    ...(o.env.MF_OIDC_DISCOVERY_URL ? { discoveryUrl: o.env.MF_OIDC_DISCOVERY_URL } : {}),
+    warn: (line) => console.warn(line),
+  }) : oidc;
   const engineGrants = createEngineGrants({
     oidcBase: o.env.MF_BLOCKS_OS_IAM_URL || oidcBase, rootKey: o.env.MF_BLOCKS_OS_ROOT_KEY || iamXBlocksKey,
     clientId: engineClientId, key: o.env.MF_BLOCKS_OS_GRANT_KEY || "", svcRaw,
@@ -809,21 +825,28 @@ export function createBlocksHost(o: {
       const parsed = await jsonBody(req);
       if (!parsed.ok) return send(res, parsed.status, { ok: false, error: { code: "invalid_input" } });
       const b = parsed.value;
-      if (!isRecord(b) || !Object.keys(b).every((k) => k === "madpProjectId")) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
+      if (!isRecord(b) || !Object.keys(b).every((k) => k === "madpProjectId" || k === "returnTo")) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
+      if (b.returnTo !== undefined && typeof b.returnTo !== "string") return send(res, 400, { ok: false, error: { code: "invalid_input" } });
       const madpProjectId = text(b.madpProjectId);
       if (!ITEM_ID.test(madpProjectId)) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
       const row = await grantProjectRow(madpProjectId, caller.context);
       if (!row.ok) return send(res, row.status, { ok: false, error: { code: row.code } });
       if (!engineGrants.configured || !oidc) return send(res, 503, { ok: false, error: { code: "not_configured" } });
       if (row.status === "active") return send(res, 200, { ok: true, data: { status: "active" } });
-      const started = await iamInitiate(res, `${o.appOrigin}/login/callback`, "", { madpProjectId, tenantId: row.tenantId, userId: caller.context.userId });
+      const grant: PendingGrant = { madpProjectId, tenantId: row.tenantId, userId: caller.context.userId, returnTo: grantReturnPath(b.returnTo, madpProjectId) };
+      if (engineRedirect.separate) {
+        // The nonce cookie must be set on the engine host: the browser goes there first, with a one-time ticket.
+        const ticket = grantTickets.issue({ ...grant, viaTicket: true });
+        return send(res, 200, { ok: true, data: { status: "sign_in", redirectUri: `${engineRedirect.origin}/api/idp/engine-grant/start?ticket=${encodeURIComponent(ticket)}` } });
+      }
+      const started = await iamInitiate(res, engineRedirect.redirectUri, "", grant);
       if (!started.ok) return send(res, started.status, { ok: false, error: { code: started.code } });
       return send(res, 200, { ok: true, data: { status: "sign_in", redirectUri: started.target } });
     })().catch(() => send(res, 503, { ok: false, error: { code: "unavailable" } }));
   };
   /** The callback of an engine-grant sign-in: same person, same project link, then the impersonation. No session change. */
   async function finishGrantSignIn(res: ServerResponse, grant: PendingGrant, tokens: { accessToken: string; refreshToken: string }, claims: OidcClaims) {
-    const context = await verify(tokens.accessToken);
+    const context = await oidcContext(claims, tokens.accessToken);
     if (context.userId !== grant.userId) return send(res, 403, { ok: false, error: { code: "sign_in_again" } });
     const row = await grantProjectRow(grant.madpProjectId, context);
     if (!row.ok) return send(res, row.status, { ok: false, error: { code: row.code } });
@@ -833,7 +856,7 @@ export function createBlocksHost(o: {
       const status = made.code === "unavailable" || made.code === "not_configured" ? 503 : made.code === "sign_in_again" ? 401 : 403;
       return send(res, status, { ok: false, error: { code: made.code } });
     }
-    return send(res, 200, { ok: true, data: { purpose: "engine-grant", madpProjectId: grant.madpProjectId, status: made.status } });
+    return send(res, 200, { ok: true, data: { purpose: "engine-grant", grant: made.status, madpProjectId: grant.madpProjectId, status: made.status, returnTo: grantReturnUrl(o.appOrigin, grant) } });
   }
   /** POST /api/blocks-project/add-asset { tenantGroupId, resource: { resourceId, name, link } }: connects a GitHub repo
    *  to the caller's Blocks project. */
@@ -900,8 +923,8 @@ export function createBlocksHost(o: {
 
   /** A pending sign-in: the IAM state, bound to this browser by an HttpOnly cookie (login CSRF), valid 10 minutes. */
   const LOGIN_COOKIE = "mf_oidc_login";
-  /** `grant`: this sign-in only makes the engine grant of that project for that Factory person; it never opens a session. */
-  type PendingGrant = { madpProjectId: string; tenantId: string; userId: string };
+  /** `grant` (PendingGrant): this sign-in only makes the engine grant of that project for that Factory person; it never
+   *  opens a session. */
   const pendingLogins = new Map<string, { nonceHash: string; at: number; grant?: PendingGrant }>();
   const PENDING_MS = 10 * 60_000;
   const sha = (v: string) => createHash("sha256").update(v).digest("hex");
@@ -950,7 +973,21 @@ export function createBlocksHost(o: {
     void (async () => {
       if (!oidc) return send(res, 503, { ok: false, error: { code: "iam_not_configured" } });
       if (req.method !== "GET") return send(res, 405, { ok: false });
-      if (!hostOk(req)) return send(res, 403, { ok: false, error: { code: "forbidden" } });
+      const idpHost = idpHostOf(String(req.headers[":authority"] ?? req.headers.host ?? ""), expectedHost, engineRedirect);
+      // GET <engine origin>/api/idp/engine-grant/start?ticket=…: a top-level navigation from the app host (same-site), so
+      // no same-origin rule here; the ticket is one-time and the callback checks the person against it.
+      if (url.pathname === "/api/idp/engine-grant/start") {
+        if (idpHost !== "engine") return send(res, 403, { ok: false, error: { code: "forbidden" } });
+        const grant = grantTickets.take(url.searchParams.get("ticket") || "");
+        if (!grant) return send(res, 400, { ok: false, error: { code: "invalid_ticket" } });
+        const started = await iamInitiate(res, engineRedirect.redirectUri, "", grant);
+        if (!started.ok) return send(res, started.status, { ok: false, error: { code: started.code } });
+        return send(res, 302, { ok: true }, { location: started.target, "cache-control": "no-store" });
+      }
+      const sameOrigin = !req.headers["sec-fetch-site"] || req.headers["sec-fetch-site"] === "same-origin";
+      if (idpHost === "other" || !sameOrigin) return send(res, 403, { ok: false, error: { code: "forbidden" } });
+      // The engine host answers only the grant callback.
+      if (idpHost === "engine" && url.pathname !== "/api/idp/callback") return send(res, 403, { ok: false, error: { code: "forbidden" } });
       if (url.pathname === "/api/idp/initiate") {
         const redirectUri = url.searchParams.get("redirectUri") || `${o.appOrigin}/login/callback`;
         if (!redirectUri.startsWith(`${o.appOrigin}/`)) return send(res, 400, { ok: false, error: { code: "invalid_redirect" } });
@@ -969,11 +1006,16 @@ export function createBlocksHost(o: {
         pendingLogins.delete(state);
         appendCookie(res, `${LOGIN_COOKIE}=; Path=/api/idp; HttpOnly; Secure; SameSite=Lax; Max-Age=0`);
         if (!pending || !nonce || Date.now() - pending.at > PENDING_MS || sha(nonce) !== pending.nonceHash) return send(res, 400, { ok: false, error: { code: "invalid_state" } });
+        // A grant state only makes the grant, a sign-in state only opens a session, the engine host never opens one.
+        const action = callbackAction(idpHost, pending);
+        if (action === "refuse") return send(res, 400, { ok: false, error: { code: "invalid_state" } });
         try {
-          const tokens = await oidc.exchange(code, state);
-          const claims = await oidc.verify(tokens.accessToken);
+          // The code is exchanged through the IAM, which holds the PKCE verifier for `state` (any client).
+          const client = action === "grant" ? (engineOidc ?? oidc) : oidc;
+          const tokens = await client.exchange(code, state);
+          const claims = await client.verify(tokens.accessToken);
           // An engine-grant sign-in: its fresh lineage goes to the impersonation (which consumes it), never to a session.
-          if (pending.grant) return await finishGrantSignIn(res, pending.grant, tokens, claims);
+          if (action === "grant" && pending.grant) return await finishGrantSignIn(res, pending.grant, tokens, claims);
           // The id token (verified the same way) carries the profile when the access token does not.
           if (!claims.email && tokens.idToken) {
             const id = await oidc.verify(tokens.idToken).catch(() => null);

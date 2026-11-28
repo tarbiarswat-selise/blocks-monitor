@@ -12,10 +12,12 @@ export type EngineGrantCheck =
   | { ok: false; code: "not_registered" | "unavailable" };
 
 /** Asks the server; a project without a Blocks OS link (no_blocks_project) needs no grant. */
-export async function checkEngineGrant(madpProjectId: string): Promise<EngineGrantCheck> {
+export async function checkEngineGrant(madpProjectId: string, returnTo?: string): Promise<EngineGrantCheck> {
   try {
     const res = await fetch("/api/blocks-project/engine-grant", {
-      method: "POST", credentials: "include", headers: blocksApiHeaders(true), body: JSON.stringify({ madpProjectId }),
+      method: "POST", credentials: "include", headers: blocksApiHeaders(true),
+      // returnTo: where the browser comes back to after the sign-in (the engine client's callback is on another host)
+      body: JSON.stringify(returnTo ? { madpProjectId, returnTo } : { madpProjectId }),
     });
     const body = (await res.json().catch(() => null)) as { ok?: boolean; data?: { status?: unknown; redirectUri?: unknown }; error?: { code?: unknown } } | null;
     if (res.ok && body?.ok && body.data?.status === "active") return { ok: true };
@@ -33,7 +35,8 @@ export async function checkEngineGrant(madpProjectId: string): Promise<EngineGra
 
 /** The "Sign in" button: a fresh sign-in address (the earlier one may be stale), then back to this page. */
 export async function signInForEngineGrant(madpProjectId: string): Promise<EngineGrantCheck> {
-  const check = await checkEngineGrant(madpProjectId);
-  if (!check.ok && check.code === "sign_in") goToIamSignIn(check.redirectUri, window.location.pathname + window.location.search);
+  const here = window.location.pathname + window.location.search;
+  const check = await checkEngineGrant(madpProjectId, here);
+  if (!check.ok && check.code === "sign_in") goToIamSignIn(check.redirectUri, here);
   return check;
 }

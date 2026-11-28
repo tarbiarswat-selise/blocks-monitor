@@ -17,10 +17,12 @@ export default function LoginCallback() {
     let active = true;
     // Remove the one-time code/state from the address bar before rendering other links.
     window.history.replaceState(null, "", "/login/callback");
-    void completeIamLogin(callback.current).then(async (returnTo) => {
+    void completeIamLogin(callback.current).then(async (done) => {
+      // An engine-grant sign-in on the engine client's host: no session here, back to the app's own address.
+      if (done.kind === "grant") { if (active) window.location.replace(done.url); return; }
       await restoreSession(true);
       if (useSession.getState().status !== "signed-in") throw new Error("Session unavailable");
-      if (active) navigate(returnTo, { replace: true });
+      if (active) navigate(done.returnTo, { replace: true });
     }).catch(() => { if (active) setError(true); });
     return () => { active = false; };
   }, [navigate]);

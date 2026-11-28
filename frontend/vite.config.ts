@@ -66,6 +66,8 @@ export default defineConfig(async ({ mode, command }) => {
   const devHost = env.VITE_BLOCKS_DEV_HOST || "dbsaun.slsblx.com";
   const devPort = Number(env.VITE_BLOCKS_DEV_PORT || LOCAL_PORT);
   const appOrigin = `https://${devHost}:${devPort}`;
+  // The engine grant's sign-in comes back on the engine client's registered host (server/blocks/engineGrantSignIn.ts).
+  const engineHost = (() => { try { return env.MF_BLOCKS_OS_ENGINE_REDIRECT_URI ? new URL(env.MF_BLOCKS_OS_ENGINE_REDIRECT_URI).hostname : ""; } catch { return ""; } })();
   const keyFile = path.join(here, ".cert/dev-key.pem");
   const certFile = path.join(here, ".cert/dev-cert.pem");
   if (cloud && command === "serve" && (!existsSync(keyFile) || !existsSync(certFile))) {
@@ -106,7 +108,7 @@ export default defineConfig(async ({ mode, command }) => {
     ...(cloud && existsSync(keyFile) && existsSync(certFile) ? { https: { key: readFileSync(keyFile), cert: readFileSync(certFile) } } : {}),
     strictPort: true,
     // The app's one origin is http://localhost:5310; 127.0.0.1 redirects there (cookies and same-origin checks are per origin).
-    allowedHosts: cloud ? [devHost, "localhost"] : ["localhost"],
+    allowedHosts: cloud ? [devHost, ...(engineHost && engineHost !== devHost ? [engineHost] : []), "localhost"] : ["localhost"],
     // The app is same-origin; Vite's default CORS middleware would answer cross-origin preflights first.
     cors: false,
     // This folder and its own node_modules (fonts and other package assets).

@@ -43,11 +43,36 @@ export function goToIamSignIn(target: string, returnTo: string): void {
   window.location.assign(target);
 }
 
-let completion: Promise<string> | null = null;
+/** session: the server set the session cookie, go to `returnTo` in the app. grant: an engine-grant sign-in on the engine
+ *  client's host (no attempt here, no session here); the browser goes back to the app at the absolute `url`. */
+export type IamCompletion = { kind: "session"; returnTo: string } | { kind: "grant"; url: string };
 
-/** Finishes the IAM callback once (shared by Strict Mode mounts): the server sets the session cookie.
- *  Resolves with the safe in-app address to return to; rejects with a calm message otherwise. */
-export function completeIamLogin(callbackUrl: string): Promise<string> {
+let completion: Promise<IamCompletion> | null = null;
+
+/** The origins a grant callback may send the browser back to: this one and the app's configured one. */
+function appOrigins(): Set<string> {
+  const out = new Set<string>([window.location.origin]);
+  const env = import.meta.env as Record<string, string | undefined>;
+  if (env.VITE_MF_APP_ORIGIN) { try { out.add(new URL(env.VITE_MF_APP_ORIGIN).origin); } catch { /* ignore */ } }
+  if (env.VITE_BLOCKS_DEV_HOST) { try { out.add(new URL(`https://${env.VITE_BLOCKS_DEV_HOST}${env.VITE_BLOCKS_DEV_PORT ? `:${env.VITE_BLOCKS_DEV_PORT}` : ""}`).origin); } catch { /* ignore */ } }
+  return out;
+}
+
+/** The absolute app address of a grant callback, or null when it is not https on an app origin with a safe path. */
+export function grantReturnUrl(raw: unknown, origins: Set<string> = appOrigins()): string | null {
+  if (typeof raw !== "string" || raw.length > 2048) return null;
+  try {
+    const url = new URL(raw);
+    if (url.protocol !== "https:" || url.username || url.password || !origins.has(url.origin)) return null;
+    const path = url.pathname + url.search + url.hash;
+    if (oidcReturnTo(path) !== path) return null;
+    return url.origin + path;
+  } catch { return null; }
+}
+
+/** Finishes the IAM callback once (shared by Strict Mode mounts): the server sets the session cookie, or (a grant
+ *  sign-in) makes the engine grant. Resolves with where to go next; rejects with a calm message otherwise. */
+export function completeIamLogin(callbackUrl: string): Promise<IamCompletion> {
   completion ??= finish(callbackUrl).catch((error) => {
     completion = null;
     throw error;
@@ -55,7 +80,7 @@ export function completeIamLogin(callbackUrl: string): Promise<string> {
   return completion;
 }
 
-async function finish(callbackUrl: string): Promise<string> {
+async function finish(callbackUrl: string): Promise<IamCompletion> {
   let raw: string | null = null;
   try {
     raw = sessionStorage.getItem(IAM_ATTEMPT_KEY);
@@ -66,9 +91,12 @@ async function finish(callbackUrl: string): Promise<string> {
   const url = new URL(callbackUrl);
   const code = url.searchParams.get("code");
   const state = url.searchParams.get("state");
-  if (url.origin !== window.location.origin || !code || !state || url.searchParams.has("error") || !raw) {
+  if (url.origin !== window.location.origin || !code || !state || url.searchParams.has("error")) {
     throw new Error(CALLBACK_ERROR);
   }
+  // No attempt on this origin: only an engine-grant sign-in (started on the app's host, finished on the engine client's
+  // host) may land here. The server checks the state against this host's login cookie and never opens a session for it.
+  if (!raw) return finishGrant(code, state);
   let attempt: { returnTo?: string; at?: number } | null;
   try { attempt = JSON.parse(raw); } catch { throw new Error(CALLBACK_ERROR); }
   if (!attempt || typeof attempt.at !== "number" || Date.now() - attempt.at > MAX_AGE_MS || attempt.at > Date.now()) {
@@ -81,5 +109,17 @@ async function finish(callbackUrl: string): Promise<string> {
   });
   const body = (await res.json().catch(() => null)) as { ok?: unknown } | null;
   if (!res.ok || body?.ok !== true) throw new Error(CALLBACK_ERROR);
-  return oidcReturnTo(attempt.returnTo);
+  return { kind: "session", returnTo: oidcReturnTo(attempt.returnTo) };
+}
+
+async function finishGrant(code: string, state: string): Promise<IamCompletion> {
+  const res = await fetch(`/api/idp/callback?${new URLSearchParams({ code, state }).toString()}`, {
+    credentials: "same-origin",
+    headers: { accept: "application/json" },
+  });
+  const body = (await res.json().catch(() => null)) as { ok?: unknown; data?: { purpose?: unknown; grant?: unknown; returnTo?: unknown } } | null;
+  if (!res.ok || body?.ok !== true || body.data?.purpose !== "engine-grant" || body.data.grant !== "active") throw new Error(CALLBACK_ERROR);
+  const target = grantReturnUrl(body.data.returnTo);
+  if (!target) throw new Error(CALLBACK_ERROR);
+  return { kind: "grant", url: target };
 }
