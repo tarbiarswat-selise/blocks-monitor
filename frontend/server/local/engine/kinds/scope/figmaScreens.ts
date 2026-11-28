@@ -5,7 +5,7 @@ import { JobFailure, JobGone, type JobRun, type KindResult } from '../../run.ts'
 import { makeRunner, makeRunnerBinary, makeRunnerProvider } from '../../ai/makeRunner.ts';
 import { figmaEngineConfig, reserveFigmaIteration, FigmaConfigurationError, assertFigmaWriteAvailable, claimFigmaWrite, finishFigmaWrite, figmaDesignerModel, type FigmaEngineConfig } from '../../ai/figmaConfig.ts';
 import { readScreenExports } from '../../ai/screenArtifacts.ts';
-import { designIntentOf, factoryDesignSource, parseProductPrototype, checkDesignCoverage, coverageFailureMessage, designCoverageTemplate, resolveRequirementKey } from '../../../../../src/domain/factoryDesign.ts';
+import { designIntentOf, designSourceMatches, jobDesignSource, parseProductPrototype, checkDesignCoverage, coverageFailureMessage, designCoverageTemplate, resolveRequirementKey } from '../../../../../src/domain/factoryDesign.ts';
 import { figmaDesignUrl, screenPreviewPath, parseFigmaScreens, screenGallery } from '../../../../../src/domain/figmaScreens.ts';
 import type { Row } from '../../../../../functions/_lib/gateway';
 import { startFigmaUploadBridge } from '../../ai/figmaUpload.ts';
@@ -50,7 +50,7 @@ export async function generateFigmaScreens(run: JobRun, brief: Row): Promise<Kin
   const kit = loadDesignKit();
   for (const problem of kit.problems) run.log(`design skill: ${problem}`);
   const intent = designIntentOf(run.p);
-  const source = factoryDesignSource(intent);
+  const source = jobDesignSource(intent, run.input.source);
   const operation = `${run.workspaceId}:${run.projectId}:${String(brief.ItemId)}`;
   try { assertFigmaWriteAvailable(config, operation, run.id); }
   catch (error) { if (error instanceof FigmaConfigurationError) throw new JobFailure(error.message, error.code); throw error; }
@@ -251,8 +251,7 @@ Write ux-plan.md and design-master.md in the working directory. The design maste
   fs.writeFileSync(stored, JSON.stringify({ id: artifactFileId }));
   // Save only the recorded exports; the preview service rebuilds the gallery from the private artifact.
   fs.writeFileSync(path.join(dir, 'preview.html'), html);
-  const latest = factoryDesignSource(designIntentOf(run.p));
-  if (latest !== source) throw new JobFailure('Requirements changed during design generation.', 'design.stale');
+  if (!designSourceMatches(designIntentOf(run.p), source)) throw new JobFailure('Requirements changed during design generation.', 'design.stale');
   const prototype = { provider: 'figma-design', projectId: run.projectId, projectUrl: result.projectUrl, revision, source, jobId: run.id, artifactFileId,
     previewUrl: screenPreviewPath(run.projectId, revision), screens: screens.map(({ png, ...s }: any) => s), ...withNoScreen, ...style };
   if (!parseFigmaScreens(prototype)) throw new JobFailure('Invalid screen revision.', 'design.figmaInvalidResult');

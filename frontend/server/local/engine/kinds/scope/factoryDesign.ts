@@ -5,7 +5,7 @@ import { JobFailure, type JobRun, type KindResult } from "../../run.ts";
 import type { Row } from "../../../../../functions/_lib/gateway";
 import { prototypeRunner } from "../../ai/prototypeRunner.ts";
 import type { AiRunner } from "../../ai/claude.ts";
-import { designIntentOf, factoryDesignSource, factoryPreviewPath, parseProductPrototype, validDesignCoverage, type DesignCoverage } from "../../../../../src/domain/factoryDesign";
+import { designIntentOf, designSourceMatches, factoryPreviewPath, jobDesignSource, parseProductPrototype, validDesignCoverage, type DesignCoverage } from "../../../../../src/domain/factoryDesign";
 import { DESIGN_PREVIEW_CSP } from "../../../../security/designPreview.ts";
 import { reserveFigmaIteration } from "../../ai/figmaConfig";
 import { loadDesignKit } from "./designKit.ts";
@@ -35,7 +35,7 @@ export async function smokeFactoryDesign(html: string): Promise<void> {
 }
 
 export async function generateFactoryDesign(run: JobRun, brief: Row): Promise<KindResult> {
-  const intent = currentDesignIntent(run), source = factoryDesignSource(intent);
+  const intent = currentDesignIntent(run), source = jobDesignSource(intent, run.input.source);
   if (source !== run.input.source) throw new JobFailure("Goals or requirements changed. Request a revision against the current project intent.", "design.stale");
   if (!intent.requirements.length) throw new JobFailure("Requirements are not ready.", "design.stale");
   // the house principles, the style directions and the screen recipes (a release without them fails here)
@@ -126,7 +126,7 @@ export async function generateFactoryDesign(run: JobRun, brief: Row): Promise<Ki
   // Tests substitute the runner, not the requirement validation; smoke remains separately browser-tested.
   if (!override) await smokeFactoryDesign(result.html);
   run.check();
-  if (factoryDesignSource(currentDesignIntent(run)) !== source) throw new JobFailure("Goals or requirements changed during design. This revision cannot be approved.", "design.stale");
+  if (!designSourceMatches(currentDesignIntent(run), source)) throw new JobFailure("Goals or requirements changed during design. This revision cannot be approved.", "design.stale");
   const revision = createHash("sha256").update(`${source}\n${result.html}\n${run.id}`).digest("hex");
   const previewUrl = factoryPreviewPath(run.projectId, revision);
   const style = prepared ? { style: styleOfRecord(prepared.record) } : {};

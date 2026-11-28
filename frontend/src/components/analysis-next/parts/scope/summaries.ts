@@ -92,8 +92,8 @@ export function useScreensSummary(ctx: AnalysisCtx): PartSummary {
   const designing = Boolean(designJob && designJob.status !== "succeeded" && designJob.status !== "failed" && designJob.status !== "cancelled");
   const requirementsRead = !requirements.isLoading && !requirements.isError;
   const look = useMemo(() => lookAndFeelFacts({
-    brief: b, briefFetching: brief.isFetching, requirements: requirements.data ?? EMPTY, requirementsRead, jobs: jobList, intentSource: intent.data?.source, intentLegacySource: intent.data?.legacySource,
-  }), [b, brief.isFetching, requirements.data, requirementsRead, jobList, intent.data?.source, intent.data?.legacySource]);
+    brief: b, briefFetching: brief.isFetching, requirements: requirements.data ?? EMPTY, requirementsRead, jobs: jobList, intentSource: intent.data?.source, intentV1Source: intent.data?.v1Source, intentLegacySource: intent.data?.legacySource,
+  }), [b, brief.isFetching, requirements.data, requirementsRead, jobList, intent.data?.source, intent.data?.v1Source, intent.data?.legacySource]);
   const designKey = useMemo(() => (b ? fingerprint([b.id, b.status, prototypeJson]) : ""), [b, prototypeJson]);
   const designReading = brief.isLoading || requirements.isLoading || designJobs.isLoading || (fromIntent && intent.isLoading);
   const readsFailed = brief.isError || requirements.isError || designJobs.isError || (fromIntent && intent.isError);

@@ -16,7 +16,7 @@ import { describeWork, runOfficialWork, type WorkAsk } from "../../server/local/
 import type { OfficialApp } from "../../server/local/engine/official/app.ts";
 import { handoffBlock, placeHandoff, removeHandoff, safeFileName } from "../../server/local/engine/official/handoff.ts";
 import { automaticDesignDirection, designSource, rawDesignRequirements } from "../../src/domain/figmaMake";
-import { designIntent, designIntentOf, factoryDesignSource } from "../../src/domain/factoryDesign";
+import { designIntent, designIntentOf, factoryDesignSource, factoryDesignSourceV1 } from "../../src/domain/factoryDesign";
 import { briefQuestions } from "../../src/domain/projectBrief";
 import { screenPreviewPath } from "../../src/domain/figmaScreens";
 
@@ -91,7 +91,7 @@ interface Fixture {
 }
 
 /** A project in one of the design modes: "figma-design" (native Figma screens), "figma-make", or "none" (no Figma). */
-function fixture(mode: "figma-design" | "figma-make" | "none", o: { id?: string; tokens?: unknown; attachments?: Row[]; bytes?: Record<string, Uint8Array> } = {}): Fixture {
+function fixture(mode: "figma-design" | "figma-make" | "none", o: { id?: string; tokens?: unknown; attachments?: Row[]; bytes?: Record<string, Uint8Array>; v1?: boolean } = {}): Fixture {
   const data: Record<string, Row[]> = { Project: [project()], Requirement: requirements(), RequirementExtra: [], Ticket: [], ChangeRequest: [], Attachment: o.attachments ?? [] };
   let brief: Row = { ItemId: "brief-1", ProjectId: P, Mode: "describe", Status: "confirmed" };
   let artifact: Record<string, unknown> = {};
@@ -102,7 +102,9 @@ function fixture(mode: "figma-design" | "figma-make" | "none", o: { id?: string;
     artifact = { ...proto, designMaster: "# Screens and tokens", uxPlan: "# Requirement-mapped journeys" };
   }
   if (mode === "figma-design") {
-    const source = factoryDesignSource(designIntent(project(), null, data.Requirement!, []));
+    const intent = designIntent(project(), null, data.Requirement!, []);
+    // a design made before 28.11 carries the v1 fingerprint (the whole intent)
+    const source = o.v1 ? factoryDesignSourceV1(intent) : factoryDesignSource(intent);
     const revision = "a".repeat(64);
     const screens = [{ name: "Requests", nodeId: "1:2", requirementKeys: ["R1"] }];
     const proto = { provider: "figma-design", projectId: P, projectUrl: "https://www.figma.com/design/file1/Requests", previewUrl: screenPreviewPath(P, revision), revision, source, jobId: "design-1", artifactFileId: "artifact-1", screens };
@@ -228,11 +230,11 @@ describe("the approved design handed to the official lanes", () => {
   });
 
   it("hands over a design approved before the intent read the Project brief note and the answers, until what it was made from changes", async () => {
-    // the fixture's design source is the intent of the project's own fields; since 08.11 the intent also reads these
-    const t = fixture("figma-design");
+    // the fixture's design source is the intent of the project's own fields (v1, as then); since 08.11 the intent also reads these
+    const t = fixture("figma-design", { v1: true });
     t.data.DocNote = [{ ItemId: "n1", ProjectId: P, Title: "Project brief", IsProjectBrief: true, BodyMd: "## About the project\n\nStaff send requests to the office and follow them up.\n" }];
     t.data.Clarification = [{ ItemId: "c1", ProjectId: P, Number: 1, Question: briefQuestions("Requests").goal, Answer: "Every staff request is answered within one working day", Status: "answered" }];
-    expect(factoryDesignSource(designIntentOf(t.run.p))).not.toBe(JSON.parse(String(t.brief.PrototypeJson)).source);
+    expect(factoryDesignSourceV1(designIntentOf(t.run.p))).not.toBe(JSON.parse(String(t.brief.PrototypeJson)).source);
     const app = repo("approved-before");
     const h = await placeHandoff(t.run, [app], tickets);
     expect(h.design?.entry).toBe("handoff.json");

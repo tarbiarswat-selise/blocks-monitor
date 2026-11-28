@@ -17,7 +17,7 @@ import type { DesignBriefRecord, RequirementRecord } from "@/blocks/requirements
 import type { FeatureRecord, MilestoneRecord, StoryRecord } from "@/blocks/scope/records";
 import { designStatus, type DesignFacts } from "@/components/design/designActions";
 import { designJobInput, makeDesignState } from "@/components/design/makeDesignState";
-import { designSourceCurrent, parseProductPrototype } from "@/domain/factoryDesign";
+import { designSourceCurrent, designSourceList, parseProductPrototype } from "@/domain/factoryDesign";
 import { automaticDesignDirection, designSource } from "@/domain/figmaMake";
 import { lockChecklist, type ChecklistItem, type ScopePhase } from "@/components/scope/blocks/pageState";
 import {
@@ -280,6 +280,8 @@ export interface LookAndFeelReads {
   jobs: readonly EngineJob[];
   /** the design intent's source (designBrief.context); undefined while it is not read */
   intentSource: string | undefined;
+  /** the same intent's v1 fingerprint: a design made before 28.11 carries it (designBrief.context v1Source) */
+  intentV1Source?: string;
   /** the source a design made before 08.11 carries (designBrief.context legacySource, designSourceCurrent) */
   intentLegacySource?: string;
 }
@@ -304,7 +306,7 @@ export function lookAndFeelFacts(r: LookAndFeelReads): LookAndFeelFacts {
   const source = fromIntent ? r.intentSource ?? "" : designSource(automaticDesignDirection(designRequirements), designRequirements);
   const incomplete = prototype?.provider === "figma-design" && prototype.reviewComplete === false;
   // the job that made the design on screen is never a new design (makeDesignState)
-  const { active, attempt } = makeDesignState(r.jobs, r.brief?.id, source, prototype ? { jobId: prototype.jobId, complete: !incomplete } : null);
+  const { active, attempt } = makeDesignState(r.jobs, r.brief?.id, fromIntent ? [source, ...designSourceList({ v1Source: r.intentV1Source })] : source, prototype ? { jobId: prototype.jobId, complete: !incomplete } : null);
   const busy = !!active;
   const failed = attempt?.status === "failed" || attempt?.status === "cancelled";
   const missingResult = attempt?.status === "succeeded" && !prototype && !r.briefFetching;
@@ -312,7 +314,7 @@ export function lookAndFeelFacts(r: LookAndFeelReads): LookAndFeelFacts {
     busy,
     hasPrototype: !!prototype,
     confirmed: r.brief?.status === "confirmed",
-    current: r.brief?.mode === "figma" && r.requirementsRead && designSourceCurrent(prototype?.source, fromIntent ? { source, legacySource: r.intentLegacySource } : { source }),
+    current: r.brief?.mode === "figma" && r.requirementsRead && designSourceCurrent(prototype?.source, fromIntent ? { source, v1Source: r.intentV1Source, legacySource: r.intentLegacySource } : { source }),
     incomplete,
     hasPreview: !!prototype?.previewUrl,
     unavailable: !busy && (failed || missingResult),

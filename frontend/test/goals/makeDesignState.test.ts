@@ -27,6 +27,13 @@ describe("Make design reconciliation", () => {
     const attempt = job(status, { designBriefId: "b1", source: "ux-1" });
     expect(makeDesignState([attempt], "b1", "ux-1").attempt).toBe(attempt);
   });
+  it("counts an attempt queued with today's records' v1 fingerprint as the attempt, so none is started again (28.11)", () => {
+    const failed = job("failed", { designBriefId: "b1", source: "factory-v1:ux-a" });
+    const state = makeDesignState([failed], "b1", ["factory-v2:ux-b", "factory-v1:ux-a"]);
+    expect(state.attempt).toBe(failed);
+    expect(state.failures).toEqual([failed]);
+    expect(makeDesignState([failed], "b1", ["factory-v2:ux-b"]).attempt).toBeUndefined();
+  });
   it("does not reuse a job for another brief or older requirements", () => {
     const jobs = [job("failed", { designBriefId: "b2", source: "ux-1" }), job("failed", { designBriefId: "b1", source: "ux-old" })];
     expect(makeDesignState(jobs, "b1", "ux-1").attempt).toBeUndefined();

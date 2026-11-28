@@ -3,7 +3,7 @@ import { useDesignBrief, useRequirements } from "@/blocks/requirements/hooks";
 import { useConfirmDesignBrief, useGenerateDesign } from "@/blocks/requirements/mutations";
 import { useEngineJobs } from "@/blocks/engine/jobs";
 import { automaticDesignDirection, designSource } from "@/domain/figmaMake";
-import { designSourceCurrent, parseProductPrototype } from "@/domain/factoryDesign";
+import { designSourceCurrent, designSourceList, parseProductPrototype } from "@/domain/factoryDesign";
 import { useDesignContext } from "@/blocks/requirements/designContext";
 import { Button, Modal } from "@/ui/kit";
 import { DesignViewer } from './DesignViewer';
@@ -44,7 +44,7 @@ export function MakeDesignPanel({ projectId, editable }: { projectId: string; ed
   const factory = prototype?.provider === "factory" || prototype?.provider === 'figma-design' || !prototype || (jobs.data ?? []).some((j) => ['factory', 'screens'].includes(String(designJobInput(j).workflow)));
   const source = factory || !prototype ? intent.data?.source ?? "" : designSource(automaticDesignDirection(designRequirements), designRequirements);
   // the job that made the design on screen is never a new design (makeDesignState)
-  const { active, finishing, makerUnread, attempt, screenshotResult, failures, history } = makeDesignState(jobs.data ?? [], brief?.id, source,
+  const { active, finishing, makerUnread, attempt, screenshotResult, failures, history } = makeDesignState(jobs.data ?? [], brief?.id, factory || !prototype ? [source, ...designSourceList(intent.data)] : source,
     prototype ? { jobId: prototype.jobId, complete: !incomplete } : null);
   // this page's request counts until it is answered or its job shows up, never as a new design over a saved one by itself
   const sending = generate.isPending && designRequestSending(sent, jobs.data ?? [], hasDesign);

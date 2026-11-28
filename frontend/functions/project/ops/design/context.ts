@@ -37,5 +37,5 @@ export async function loadDesignSourcesFromDeps(deps: OpDeps, projectId: string)
 }
 export const designContext = defineOp({ op: "designBrief.context", kind: "view", scope: "project", permission: "view",
   args: v.object({ projectId: v.id() }),
-  async handler(_ctx, args, deps) { const { intent, source, legacySource } = await loadDesignSourcesFromDeps(deps, args.projectId); return { intent, source, legacySource }; },
+  async handler(_ctx, args, deps) { const { intent, source, v1Source, legacySource } = await loadDesignSourcesFromDeps(deps, args.projectId); return { intent, source, v1Source, legacySource }; },
 });

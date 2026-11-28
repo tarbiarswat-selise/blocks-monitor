@@ -86,8 +86,12 @@ const LIVE: readonly string[] = ["queued", "claimed", "running"];
  * before that job's row turns succeeded, and the job list is read on its own clock, so for a few seconds the page can
  * hold the finished design and its job still marked running. With the design complete that job is done (it is not
  * `active`, nothing waits on it); with screens still missing it is finishing that same design (`finishing`).
- * `makerUnread`: that job is not read as finished yet (still marked active, or not in the list), so the list is due a read. */
-export function makeDesignState(jobs: readonly EngineJob[], briefId: string | undefined, source: string, saved?: SavedDesign | null) {
+ * `makerUnread`: that job is not read as finished yet (still marked active, or not in the list), so the list is due a read.
+ * `source`: today's source, or every source a request for today's records may carry (designSourceList: one queued
+ * before 28.11 carries the v1 fingerprint and is still the attempt for these records, so it never starts another). */
+export function makeDesignState(jobs: readonly EngineJob[], briefId: string | undefined, source: string | readonly string[], saved?: SavedDesign | null) {
+  const sources: readonly string[] = typeof source === "string" ? [source] : source;
+  const forToday = (j: EngineJob) => { const s = designJobInput(j).source; return typeof s === "string" && sources.includes(s); };
   const relevant = jobs.filter((j) => !briefId || designJobInput(j).designBriefId === briefId)
     .sort((a, b) => (Date.parse(b.createdAt ?? '') || 0) - (Date.parse(a.createdAt ?? '') || 0));
   const madeIt = (j: EngineJob) => !!saved && j.id === saved.jobId;
@@ -96,8 +100,8 @@ export function makeDesignState(jobs: readonly EngineJob[], briefId: string | un
   const maker = saved ? jobs.find(madeIt) : undefined;
   const makerUnread = !!saved && (!maker || LIVE.includes(maker.status));
   const makeJobs = relevant.filter((j) => typeof designJobInput(j).source === "string");
-  const attempt = makeJobs.find((j) => designJobInput(j).source === source);
-  const failures = relevant.filter((j) => j.status === "failed" && designJobInput(j).source === source)
+  const attempt = makeJobs.find(forToday);
+  const failures = relevant.filter((j) => j.status === "failed" && forToday(j))
     .sort((a, b) => Date.parse(b.createdAt ?? "") - Date.parse(a.createdAt ?? ""));
   const screenshotResult = attempt?.status === "succeeded" && attempt.outputRefs?.some((r) => r.schema === "DesignScreen") === true;
   return { active, finishing, makerUnread, attempt, screenshotResult, failures, history: makeJobs.filter((j) => designJobInput(j).requestType === "design-change") };

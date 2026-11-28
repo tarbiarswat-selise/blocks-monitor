@@ -6,7 +6,7 @@ import { describe, expect, it } from "vitest";
 import { fakeCtx, memoryGateway, runOp, seedProject, seedRow, seedWorkspace } from "../../functions/_lib/testing";
 import { DESIGN_OPS } from "../../functions/project/ops/design";
 import { REQUIREMENT_OPS } from "../../functions/project/ops/requirements";
-import { designIntent, designIntentOf, designProject, designSourceCurrent, designSources, designSourcesOf, factoryDesignSource } from "../../src/domain/factoryDesign";
+import { designIntent, designIntentOf, designProject, designSourceCurrent, designSourceList, designSources, designSourcesOf, factoryDesignSource, factoryDesignSourceV1, jobDesignSource } from "../../src/domain/factoryDesign";
 import { screenPreviewPath } from "../../src/domain/figmaScreens";
 import { briefMarkdown, briefQuestions } from "../../src/domain/projectBrief";
 
@@ -103,9 +103,9 @@ describe("the design intent through the ops and the engine's rows", () => {
 describe("a design made before the intent read the brief note and the answers", () => {
   const ME = { userId: "member-1", email: "sandra.keller@selisegroup.com", displayName: "Sandra Keller" };
   const OLD_KEYS = ["Goal", "TargetUsers", "Brief", "SetupWorkflows", "SetupExclusions", "SetupConstraints", "SetupMustHaves"];
-  /** The design source exactly as it was worked out before 08.11 (the project's own fields, nothing else). */
+  /** The design source exactly as it was worked out before 08.11 (the project's own fields, nothing else; v1 algorithm). */
   const oldSource = (project: Record<string, unknown>, objective: Record<string, unknown>, requirements: Record<string, unknown>[]) =>
-    factoryDesignSource({ version: 1, project: Object.fromEntries(OLD_KEYS.map((k) => [k, project[k] ?? ""])),
+    factoryDesignSourceV1({ version: 1, project: Object.fromEntries(OLD_KEYS.map((k) => [k, project[k] ?? ""])),
       objective: { statement: String(objective.Statement), criteria: objective.AcceptanceCriteria as string[] },
       requirements: requirements.map((r) => ({ key: String(r.Key), title: String(r.Title), text: String(r.Text), criteria: r.AcceptanceCriteria as string[] })), extras: [] });
   function setup(status: "draft" | "confirmed", made: "before" | "now" = "before") {
@@ -138,7 +138,7 @@ describe("a design made before the intent read the brief note and the answers", 
     expect(context.body.data.legacySource).toBe(t.source);
     expect(context.body.data.source).not.toBe(t.source); // the description, goal and users are read now
     expect(context.body.data.source).toBe(factoryDesignSource(context.body.data.intent));
-    expect(designSourcesOf(t.view)).toEqual({ source: context.body.data.source, legacySource: context.body.data.legacySource });
+    expect(designSourcesOf(t.view)).toEqual({ source: context.body.data.source, v1Source: context.body.data.v1Source, legacySource: context.body.data.legacySource });
     expect(designSourceCurrent(t.source, context.body.data)).toBe(true);
   });
 
@@ -181,9 +181,98 @@ describe("a design made before the intent read the brief note and the answers", 
 
   it("never takes a missing, pending or empty source for a current one", () => {
     const sources = designSources(designIntent({ Goal: "Reduce double bookings across all branches" }, null, [], []), { Goal: "Reduce double bookings across all branches" });
-    expect(sources.legacySource).toBe(sources.source); // a project with its own fields keeps one source
+    expect(sources.legacySource).toBe(sources.v1Source); // a project with its own fields keeps one source
     for (const stored of [undefined, null, "", "pending:job-1"]) expect(designSourceCurrent(stored, sources)).toBe(false);
     expect(designSourceCurrent(sources.source, undefined)).toBe(false);
     expect(designSourceCurrent(sources.source, { source: sources.source })).toBe(true);
+  });
+});
+
+// The design fingerprint (v2, 28.11) covers only what shapes screens (designScreenIntent). On DEV ("Lunch Poll") adding
+// acceptance criteria to the objective ("how we'll know it worked") after the design was made flagged it "Needs a new
+// revision", and a new design takes about an hour. A design made before 28.11 keeps its v1 fingerprint and is judged by
+// the v1 algorithm only, so the change of algorithm never flips it on its own.
+describe("the design fingerprint covers only what shapes screens", () => {
+  const ME = { userId: "member-1", email: "sandra.keller@selisegroup.com", displayName: "Sandra Keller" };
+  function setup(made: "v2" | "v1" = "v2") {
+    const gateway = memoryGateway();
+    const { workspaceId } = seedWorkspace(gateway, { members: [{ ...ME, roleKey: "member" }] });
+    const { projectId } = seedProject(gateway, { workspaceId, Name: NAME, Stage: "requirements", CreatedByUserId: ME.userId, Goal: GOAL_ANSWER, TargetUsers: USERS_ANSWER, Brief: DESCRIPTION,
+      SetupMustHaves: '[{"text":"Calendar of free slots","priority":"must"}]', SetupConstraints: '[{"kind":"languages","text":"German and French"}]' });
+    const own = { ProjectId: projectId, WorkspaceId: workspaceId, ReaderIds: [ME.userId] };
+    const objectiveId = seedRow(gateway, "Objective", { ...own, Statement: "Repairs are booked online", AcceptanceCriteria: [], Status: "draft" });
+    const requirementId = seedRow(gateway, "Requirement", { ...own, Key: "book-visit", Number: 1, Title: "Book a visit", Text: "Customers pick a slot.", AcceptanceCriteria: ["The slot is held"], Priority: "must", Status: "draft", SortOrder: 0 });
+    const rows = (schema: string) => gateway.rows(schema).filter((r) => r.ProjectId === projectId);
+    const view = { get project() { return gateway.rows("Project").find((r) => r.ItemId === projectId)!; }, objective: () => rows("Objective")[0], requirements: () => rows("Requirement"), rows };
+    const source = made === "v2" ? factoryDesignSource(designIntentOf(view)) : factoryDesignSourceV1(designIntentOf(view));
+    const revision = "d".repeat(64);
+    const prototype = { provider: "figma-design", projectId, projectUrl: "https://www.figma.com/design/abc/Screens", previewUrl: screenPreviewPath(projectId, revision), revision,
+      source, jobId: "j1", artifactFileId: "f1", screens: [{ name: "Book a visit", nodeId: "1:2", requirementKeys: ["book-visit"] }] };
+    seedRow(gateway, "DesignBrief", { ...own, Mode: "figma", Instructions: "Calm", Status: "draft", PrototypeJson: JSON.stringify(prototype) });
+    const call = (op: string) => runOp("project", DESIGN_OPS, { ctx: fakeCtx(ME), gateway, request: { op, args: { projectId } } });
+    const current = async () => designSourceCurrent(source, (await call("designBrief.context")).body.data);
+    const extra = (o: Record<string, unknown>) => seedRow(gateway, "RequirementExtra", { ...own, Title: "", Who: "", Steps: [], ConstraintKind: "", Status: "active", ...o });
+    return { gateway, call, view, source, current, extra, objectiveId, requirementId, projectId };
+  }
+
+  it("keeps a design current when acceptance criteria are added to the objective after it was made", async () => {
+    const t = setup();
+    expect(await t.current()).toBe(true);
+    t.gateway.update("Objective", t.objectiveId, { AcceptanceCriteria: ["Half of all repairs are booked online within three months", "Phone calls drop by 30%"] } as never);
+    expect(designIntentOf(t.view).objective.criteria).toHaveLength(2); // the design is still drawn from the whole intent
+    expect(await t.current()).toBe(true);
+    const res = await t.call("designBrief.confirm");
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+  });
+
+  it("keeps it current for planning facts: a deadline or budget, and the must-haves' priority words", async () => {
+    const t = setup();
+    t.extra({ Kind: "constraint", ConstraintKind: "deadline", Title: "Live before 1 March" });
+    t.extra({ Kind: "constraint", ConstraintKind: "budget", Title: "About CHF 80 000" });
+    t.gateway.update("Project", t.projectId, { SetupMustHaves: '[{"text":"Calendar of free slots","priority":"could"}]',
+      SetupConstraints: '[{"kind":"languages","text":"German and French"},{"kind":"deadline","text":"Spring"}]' } as never);
+    expect(designIntentOf(t.view).extras).toHaveLength(2);
+    expect(await t.current()).toBe(true);
+  });
+
+  it("makes it out of date when something a screen shows changes", async () => {
+    const changes: ((t: ReturnType<typeof setup>) => void)[] = [
+      (t) => t.gateway.update("Requirement", t.requirementId, { AcceptanceCriteria: ["The slot is held", "A held slot shows its expiry time"] } as never),
+      (t) => t.gateway.update("Objective", t.objectiveId, { Statement: "Repairs and spare parts are booked online" } as never),
+      (t) => t.extra({ Kind: "workflow", Title: "Desk reschedules a visit", Who: "Service desk", Steps: ["Open the visit", "Pick a new slot"] }),
+      (t) => t.extra({ Kind: "constraint", ConstraintKind: "compliance", Title: "Consent before storing a phone number" }),
+      (t) => t.gateway.update("Project", t.projectId, { SetupMustHaves: '[{"text":"Calendar of free slots and a waiting list","priority":"must"}]' } as never),
+      (t) => t.gateway.update("Project", t.projectId, { SetupConstraints: '[{"kind":"languages","text":"German, French and Italian"}]' } as never),
+    ];
+    for (const change of changes) {
+      const t = setup();
+      change(t);
+      expect(await t.current()).toBe(false);
+    }
+  });
+
+  it("judges a design made before 28.11 by its own (v1) fingerprint: current while unchanged, stale once its intent changes", async () => {
+    const t = setup("v1");
+    expect(t.source.startsWith("factory-v1:")).toBe(true);
+    expect(await t.current()).toBe(true); // the new algorithm alone never flips it
+    expect((await t.call("designBrief.context")).body.data.source).not.toBe(t.source);
+    t.gateway.update("Objective", t.objectiveId, { AcceptanceCriteria: ["Phone calls drop by 30%"] } as never);
+    expect(await t.current()).toBe(false); // the v1 fingerprint covered the objective's criteria
+    // a v1 source is never compared with a v2 one, nor a v2 source with a v1 one
+    const v2 = setup();
+    const data = (await v2.call("designBrief.context")).body.data;
+    expect(designSourceCurrent(v2.source, { ...data, source: data.v1Source })).toBe(false);
+    expect(designSourceCurrent(data.v1Source, { source: data.source })).toBe(false);
+    // a context from functions older than 28.11 (no v1Source, its source the v1 one) still judges a v1 design
+    expect(designSourceCurrent(data.v1Source, { source: data.v1Source, legacySource: data.legacySource })).toBe(true);
+  });
+
+  it("lets a design job queued with the v1 fingerprint keep it while it still describes the records", () => {
+    const t = setup();
+    const intent = designIntentOf(t.view), v1 = factoryDesignSourceV1(intent), v2 = factoryDesignSource(intent);
+    expect(jobDesignSource(intent, v1)).toBe(v1);
+    expect(jobDesignSource(intent, v2)).toBe(v2);
+    expect(jobDesignSource(intent, "factory-v1:ux-0-0")).toBe(v2); // no longer this intent: the job is stale
+    expect(designSourceList(designSourcesOf(t.view))).toEqual([v2, v1]);
   });
 });

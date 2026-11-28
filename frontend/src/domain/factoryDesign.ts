@@ -53,25 +53,81 @@ export interface DesignRows {
 /** The intent from the engine's rows: the same records as the functions' loadDesignIntent, so both sides hash alike. */
 export const designIntentOf = (p: DesignRows): DesignIntent => designIntent(p.project, p.objective(), p.requirements(), p.rows("RequirementExtra"),
   { notes: p.rows("DocNote"), clarifications: p.rows("Clarification") });
-export const factoryDesignSource = (intent: DesignIntent): string => `factory-v1:${designSource(JSON.stringify(intent), [])}`;
+/** Constraint kinds that plan the work (when, for how much) and never change a screen. */
+const PLANNING_CONSTRAINTS: ReadonlySet<string> = new Set(["deadline", "budget"]);
+/** A project's setup list as stored (compact JSON in a string field, or already a list); anything else as it is. */
+function setupList(v: unknown): unknown {
+  if (typeof v !== "string" || !v.trim().startsWith("[")) return v;
+  try { return JSON.parse(v); } catch { return v; }
+}
+const planning = (x: unknown): boolean => !!x && typeof x === "object" && PLANNING_CONSTRAINTS.has(text((x as Record<string, unknown>).kind));
 
-/** What a saved design's source is checked against. `source` is the current intent's: a new design is made from it.
- *  `legacySource` is the same records worked out as before 08.11, when the intent read only the project's own Goal,
- *  TargetUsers and Brief (not yet the Project brief note, the brief answers or the objective as the goal): a design made
- *  then carries that source. */
-export interface DesignSources { source: string; legacySource: string }
+/** The part of the intent that shapes screens: what the design fingerprint (factoryDesignSource) covers. The design is
+ *  drawn from the whole intent, but only these facts can change a screen: the goal, the users, the description, the
+ *  workflows, what is left out, the must-haves' words, the constraints a screen can show (compliance, languages,
+ *  integrations, other), the objective's statement, every requirement (title, text, acceptance criteria: the design
+ *  maps each criterion onto its screens) and every workflow, exclusion and screen-relevant constraint extra. Left out:
+ *  the objective's acceptance/success criteria ("how we'll know it worked": measured after launch, never drawn), the
+ *  must-haves' priority words (must/should/could) and the planning constraints (deadline, budget), so adding or
+ *  rewording one never makes a saved design stale (a new design takes about an hour). */
+export interface DesignScreenIntent {
+  version: 2;
+  project: Record<string, unknown>;
+  objective: { statement: string };
+  requirements: DesignIntent["requirements"];
+  extras: Record<string, unknown>[];
+}
+export function designScreenIntent(intent: DesignIntent): DesignScreenIntent {
+  const project: Record<string, unknown> = { ...intent.project };
+  const musts = setupList(project.SetupMustHaves);
+  if (Array.isArray(musts)) project.SetupMustHaves = musts.map((m) => m && typeof m === "object" ? text((m as Record<string, unknown>).text) : m);
+  const constraints = setupList(project.SetupConstraints);
+  if (Array.isArray(constraints)) project.SetupConstraints = constraints.filter((c) => !planning(c));
+  return { version: 2, project, objective: { statement: intent.objective.statement }, requirements: intent.requirements,
+    extras: intent.extras.filter((e) => !(e.kind === "constraint" && PLANNING_CONSTRAINTS.has(text(e.constraintKind)))) };
+}
+/** The design fingerprint a new design is made and checked with (v2: designScreenIntent). */
+export const factoryDesignSource = (intent: DesignIntent): string => `factory-v2:${designSource(JSON.stringify(designScreenIntent(intent)), [])}`;
+/** The fingerprint designs made before 28.11 carry (v1: the whole intent, the objective's criteria included). A saved v1
+ *  source is only ever compared with the v1 fingerprint of today's records, so such a design stays current exactly
+ *  while the whole intent is unchanged, as before; it never flips by the change of algorithm alone. */
+export const factoryDesignSourceV1 = (intent: DesignIntent): string => `factory-v1:${designSource(JSON.stringify(intent), [])}`;
+const isV1 = (s: unknown): s is string => typeof s === "string" && s.startsWith("factory-v1:");
+/** Whether a job's recorded source still describes `intent`, by the algorithm it was made with. */
+export const designSourceMatches = (intent: DesignIntent, source: unknown): boolean =>
+  typeof source === "string" && source !== "" && (isV1(source) ? source === factoryDesignSourceV1(intent) : source === factoryDesignSource(intent));
+/** The source a design job works and saves under: the one it was queued with when that still describes `intent` (a job
+ *  queued before 28.11 keeps its v1 source, so its checkpoints and the saved design agree), else today's (which then
+ *  does not match the request: the job is stale). */
+export const jobDesignSource = (intent: DesignIntent, queued: unknown): string =>
+  isV1(queued) && designSourceMatches(intent, queued) ? queued : factoryDesignSource(intent);
+
+/** What a saved design's source is checked against. `source` is the current intent's (v2): a new design is made from
+ *  it. `v1Source` is the same intent by the v1 algorithm (a design made before 28.11 carries that). `legacySource` is
+ *  the same records worked out as before 08.11 (v1 algorithm), when the intent read only the project's own Goal,
+ *  TargetUsers and Brief (not yet the Project brief note, the brief answers or the objective as the goal): a design
+ *  made then carries that source. */
+export interface DesignSources { source: string; v1Source: string; legacySource: string }
 export function designSources(intent: DesignIntent, project: Record<string, unknown>): DesignSources {
   const legacy: DesignIntent = { ...intent, project: Object.fromEntries(PROJECT_KEYS.map((k) => [k, project[k] ?? ""])) };
-  return { source: factoryDesignSource(intent), legacySource: factoryDesignSource(legacy) };
+  return { source: factoryDesignSource(intent), v1Source: factoryDesignSourceV1(intent), legacySource: factoryDesignSourceV1(legacy) };
 }
 /** designSources from the engine's rows (the functions' loadDesignSources reads the same records). */
 export const designSourcesOf = (p: DesignRows): DesignSources => designSources(designIntentOf(p), p.project);
-/** Whether a saved design was made from the project's current records: its source is the current intent's, or it was
- *  made before 08.11 and the records that intent read are unchanged. Reading the description and the brief answers
- *  since then is no change of the project, so it never makes an approved design out of date by itself; a change of
- *  the goal, the users, the description field, the setup lists, the objective, a requirement or an extra still does. */
+/** The sources a design job for today's records may carry (makeDesignState: an attempt queued before 28.11 is still
+ *  the attempt for these records). */
+export const designSourceList = (sources: Partial<DesignSources> | null | undefined): string[] =>
+  [sources?.source, sources?.v1Source].filter((s): s is string => typeof s === "string" && s !== "");
+/** Whether a saved design was made from the project's current records, by the algorithm its source was made with: a
+ *  v2 source against today's v2 fingerprint (only what shapes screens, designScreenIntent), a v1 source against today's
+ *  v1 fingerprint or, made before 08.11, the records that intent read. Reading the description and the brief answers
+ *  since 08.11 is no change of the project, so it never makes an approved design out of date by itself. A context read
+ *  from functions older than 28.11 has no v1Source; its `source` is then the v1 one. */
 export function designSourceCurrent(stored: unknown, sources: Partial<DesignSources> | null | undefined): boolean {
-  return typeof stored === "string" && stored !== "" && !!sources && (stored === sources.source || stored === sources.legacySource);
+  if (typeof stored !== "string" || stored === "" || !sources) return false;
+  if (!isV1(stored)) return stored === sources.source;
+  const v1 = sources.v1Source ?? (isV1(sources.source) ? sources.source : undefined);
+  return stored === v1 || stored === sources.legacySource;
 }
 export const factoryPreviewPath = (projectId: string, revision: string): string => `/api/design-preview/${encodeURIComponent(projectId)}/${encodeURIComponent(revision)}`;
 export interface FactoryPrototype {
@@ -90,7 +146,7 @@ export function parseFactoryPrototype(raw: unknown): FactoryPrototype | null {
     const p = typeof raw === "string" ? JSON.parse(raw) : raw;
     if (!p || p.provider !== "factory" || ![p.projectId, p.jobId, p.revision, p.artifactFileId].every((v) => typeof v === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(v)) ||
       !/^[a-f0-9]{64}$/.test(p.revision) ||
-      typeof p.source !== "string" || !/^(factory-v1:ux-|pending:)/.test(p.source) ||
+      typeof p.source !== "string" || !/^(factory-v[12]:ux-|pending:)/.test(p.source) ||
       p.previewUrl !== factoryPreviewPath(p.projectId, p.revision) || p.projectUrl !== p.previewUrl ||
       (p.figmaReferenceUrl !== null && !makeProjectUrl(p.figmaReferenceUrl))) return null;
     return p as FactoryPrototype;

@@ -30,7 +30,7 @@ export function parseFigmaScreens(raw: unknown): FigmaScreens | null {
       (p.totalScreens !== undefined && (!Number.isInteger(p.totalScreens) || p.totalScreens < p.screens?.length || p.totalScreens > 80)) ||
       !validNoScreen(p.noScreen) ||
       ![p.projectId, p.jobId, p.artifactFileId].every((s) => typeof s === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(s)) ||
-      !/^[a-f0-9]{64}$/.test(p.revision) || typeof p.source !== "string" || !/^(factory-v1:ux-|pending:)/.test(p.source) ||
+      !/^[a-f0-9]{64}$/.test(p.revision) || typeof p.source !== "string" || !/^(factory-v[12]:ux-|pending:)/.test(p.source) ||
       p.previewUrl !== screenPreviewPath(p.projectId, p.revision) || !Array.isArray(p.screens) || !p.screens.length || p.screens.length > 80 ||
       !p.screens.every((s: any) => typeof s.name === "string" && s.name.length > 0 && s.name.length <= 200 && /^\d+:\d+$/.test(s.nodeId) &&
         Array.isArray(s.requirementKeys) && (p.reviewComplete === false || s.requirementKeys.length > 0) && s.requirementKeys.every((k: any) => typeof k === "string") &&
