@@ -27,7 +27,8 @@ export type SessionRead =
   | { state: "unavailable" };
 
 export interface SessionStore {
-  create(req: IncomingMessage, res: ServerResponse, tokens: IamTokens): SessionData;
+  /** opts.lifetimeMs: how long the session lasts in total (it renews its access token meanwhile); default 8 hours. */
+  create(req: IncomingMessage, res: ServerResponse, tokens: IamTokens, opts?: { lifetimeMs?: number }): SessionData;
   read(req: IncomingMessage, res: ServerResponse): Promise<SessionRead>;
   end(req: IncomingMessage, res: ServerResponse): SessionData | null;
   clear(res: ServerResponse): void;

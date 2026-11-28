@@ -95,7 +95,7 @@ export function createOidc(c: OidcConfig) {
     // Blocks IAM signs with one key per tenant: the published URLs default to tenant "api", so name our tenant.
     const forTenant = (u: string): string => { const x = new URL(u); x.searchParams.set("tenant_id", c.xBlocksKey); return x.toString(); };
     const userinfo = str(doc.userinfo_endpoint);
-    const value: Discovery = { issuer: str(doc.issuer) || null, jwksUri: forTenant(jwksUri), tokenEndpoint, userinfoEndpoint: userinfo.startsWith("https://") ? forTenant(userinfo) : null };
+    const value: Discovery = { issuer: str(doc.issuer) || null, jwksUri: forTenant(jwksUri), tokenEndpoint: forTenant(tokenEndpoint), userinfoEndpoint: userinfo.startsWith("https://") ? forTenant(userinfo) : null };
     discovery = { at: now(), value };
     return value;
   }
@@ -193,6 +193,11 @@ export function createOidc(c: OidcConfig) {
     if (issued.size > 20_000) issued.delete(issued.keys().next().value!);
     issued.set(tokenKey(token), now() + Math.max(60, Math.min(expiresInSec, 86_400)) * 1000);
   }
+  /** A token read back from this server's own encrypted session store came from the token endpoint too (it was put
+   *  there by the code exchange or a refresh), also when the process restarted since. */
+  function trustServerHeld(token: string, untilMs: number): void {
+    if (untilMs > now()) issued.set(tokenKey(token), untilMs);
+  }
   function issuedToUs(token: string): boolean {
     const until = issued.get(tokenKey(token));
     return until !== undefined && until > now();
@@ -267,8 +272,8 @@ export function createOidc(c: OidcConfig) {
         body: new URLSearchParams({ grant_type: "refresh_token", refresh_token: refreshToken, client_id: c.clientId }).toString(),
         signal: AbortSignal.timeout(12_000),
       });
-      if (res.status >= 500 || res.status === 429) return { ok: false, refused: false };
-      if (!res.ok) return { ok: false, refused: true };
+      if (res.status >= 500 || res.status === 429) { c.warn?.(`[oidc] refresh unavailable (http_${res.status})`); return { ok: false, refused: false }; }
+      if (!res.ok) { c.warn?.(`[oidc] refresh refused (http_${res.status})`); return { ok: false, refused: true }; }
       const tokens = tokensOf(await res.json().catch(() => null));
       if (!tokens) return { ok: false, refused: true };
       rememberIssued(tokens.accessToken, tokens.expiresInSec);
@@ -276,7 +281,7 @@ export function createOidc(c: OidcConfig) {
     } catch { return { ok: false, refused: false }; }
   }
 
-  return { verify, userinfo, exchange, refresh, discover };
+  return { verify, userinfo, exchange, refresh, discover, trustServerHeld };
 }
 
 function profileClaims(p: Record<string, unknown>) {

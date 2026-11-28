@@ -167,6 +167,8 @@ export function createBlocksHost(o: {
   }
   /** Initial platform super admins (MF_PLATFORM_SUPER_ADMIN_EMAILS); every other OIDC user is a normal user (mf-user)
    *  whose platform permissions come from the existing PlatformRoleAssignment rows (by user id). */
+  /** How long a Blocks IAM sign-in keeps the person signed in (MF_OIDC_SESSION_DAYS, default 30, at most 31). */
+  const oidcSessionDays = Math.min(Math.max(Number(o.env.MF_OIDC_SESSION_DAYS) || 30, 1), 31);
   const superAdminEmails = new Set(listEnv(o.env.MF_PLATFORM_SUPER_ADMIN_EMAILS).map((e) => e.toLowerCase()));
   type Profile = { email: string; firstName: string; lastName: string; displayName: string };
   const profiles = new Map<string, Profile & { at: number }>();
@@ -245,7 +247,10 @@ export function createBlocksHost(o: {
     if (current.state === "unavailable") return { state: "unavailable" };
     let token: string;
     let sid: string | null = null;
-    if (current.state === "ok") { token = current.session.accessToken; sid = current.session.sid; }
+    if (current.state === "ok") {
+      token = current.session.accessToken; sid = current.session.sid;
+      if (oidc && isOidcToken(token)) oidc.trustServerHeld(token, current.session.expiresAtMs);
+    }
     else {
       const bearer = bearerTokenOf(req);
       if (!bearer) return { state: "none" };
@@ -846,7 +851,8 @@ export function createBlocksHost(o: {
           const context = await verify(tokens.accessToken);
           const expiresAtMs = Math.min(Date.now() + tokens.expiresInSec * 1000, claims.exp * 1000);
           // The session belongs to the Factory account the sign-in maps to (the caller resolution compares against it).
-          sessions.create(req, res, { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || "oidc-session", expiresAtMs, userId: context.userId });
+          sessions.create(req, res, { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || "oidc-session", expiresAtMs, userId: context.userId },
+            { lifetimeMs: oidcSessionDays * 24 * 60 * 60 * 1000 });
           await ensurePersonalWorkspace(context).catch(() => null);
           return send(res, 200, { ok: true, data: { profile: profileOf(context), expiresInSec: Math.max(0, Math.round((expiresAtMs - Date.now()) / 1000)) } });
         } catch (e) {

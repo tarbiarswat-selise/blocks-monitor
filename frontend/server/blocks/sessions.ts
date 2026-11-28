@@ -20,6 +20,8 @@ export interface SessionPersistence {
 const STORE_AAD = Buffer.from("madp-factory/blocks-sessions/v1");
 const MAX_SESSIONS = 1000;
 const SESSION_MS = 8 * 60 * 60 * 1000;
+/** The longest a session may last (Blocks IAM sign-ins: 30 days by default, renewing the 15-minute token meanwhile). */
+const MAX_SESSION_MS = 31 * 24 * 60 * 60 * 1000;
 
 /** A key for the session store, derived (HKDF-SHA256) from an existing server secret; null without one. */
 export function sessionStoreKey(secret: string | undefined, tenant: string | undefined): Buffer | null {
@@ -115,16 +117,17 @@ export function createBlocksSessions(iam: Pick<IamAuth, "refresh">, now = Date.n
   const clear = (res: ServerResponse) => setSessionCookie(res, clearSessionCookie({ secure: true }));
   const copy = (session: SessionData): SessionRead => ({ state: "ok", session: { ...session } });
   return {
-    create(req, res, tokens) {
+    create(req, res, tokens, opts) {
       for (const [id, value] of entries) if (value.endsAtMs <= now()) entries.delete(id);
       if (entries.size >= MAX_SESSIONS) throw new Error("session_capacity");
       entries.delete(idOf(req));
       const raw = randomBytes(32).toString("hex");
       const sid = createHash("sha256").update(raw).digest("hex");
-      const data: SessionData = { ...tokens, sid, issuedAtMs: now(), endsAtMs: now() + SESSION_MS };
+      const lifetimeMs = Math.min(Math.max(opts?.lifetimeMs ?? SESSION_MS, 60_000), MAX_SESSION_MS);
+      const data: SessionData = { ...tokens, sid, issuedAtMs: now(), endsAtMs: now() + lifetimeMs };
       entries.set(sid, data);
       save();
-      setSessionCookie(res, sessionCookie(raw, { secure: true, maxAgeS: SESSION_MS / 1000 }));
+      setSessionCookie(res, sessionCookie(raw, { secure: true, maxAgeS: Math.floor(lifetimeMs / 1000) }));
       return { ...data };
     },
     async read(req, res) {
