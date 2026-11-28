@@ -21,6 +21,20 @@
 //   iam  GET  /auth/client-credentials, POST /auth/client-credentials[/{id}/rotate-secret]   the server's service
 //                                             identity (SaveClientCredentialRequest; the secret is answered once, on
 //                                             create or rotate; client id = itemId)
+//   iam  (applyBlocksOsSignIn) who may get in on the hosted login page (IamController signup-settings,
+//                                             LoginPolicyController, AuthenticationController identity-providers):
+//        GET  /iam/signup-settings/admin, POST /iam/signup-settings   self sign-up (SaveSignUpSettingRequest: the whole
+//                                             setting is replaced, so roles/permissions already there are carried);
+//                                             the login page shows "Sign up" when email or SSO sign-up is on, and every
+//                                             email sign-up gets DefaultRolesForNewUserOnSignUp (the product's user role)
+//        GET  /iam/login-policy, POST /iam/login-policy   tenant policy {allowEmbedded, allowOidc, allowPassword,
+//                                             allowSocial} (all on by default): only turned ON here, never off
+//        GET  /auth/identity-providers, PATCH /auth/identity-providers/{id}/status, PUT /auth/identity-providers/{id}
+//                                             Google / Microsoft buttons: active `social` providers of THIS tenant. The
+//                                             platform shares none: each project registers its own OAuth app (client id
+//                                             + secret, POST /auth/identity-providers), so the engine only switches on a
+//                                             provider the owner already registered and gives it the user role
+//                                             (SSO sign-ups get the provider's InitialRoles, not the sign-up default)
 //
 // Idempotent: the ids and the API base URL are kept in the product's engine state (factory.json, key
 // `blocksOsIdentity`, next to the registry), the service secret and the session secret sealed in it with
@@ -67,6 +81,8 @@ export interface BlocksOsProductIdentity {
   serviceRole: string;
   /** SECRET: SESSION_SECRET (encrypts the app's session cookie). */
   sessionSecret: string;
+  /** What the hosted login page offers now (applyBlocksOsSignIn). */
+  signIn?: SignInOutcome;
 }
 
 /** What the engine keeps (no secret in the clear: `sealed` holds them). */
@@ -253,6 +269,9 @@ export interface EnsureIdentityOptions {
   env?: Env;
   /** Local dev callbacks registered next to the app's own (the template's Vite port); [] for none. */
   localRedirectUris?: readonly string[];
+  /** Who may sign in on the hosted login page (applyBlocksOsSignIn); default: email + password sign-up on, Google and
+   *  Microsoft on where the project has them registered. */
+  signIn?: SignInWanted;
   log?: (line: string) => void;
   /** Tests. */
   now?: () => number;
@@ -267,6 +286,181 @@ const SETUP_FAILED = "Setting up the app's sign-in on your Blocks project did no
 export function iamHostOf(env: Env): string {
   const raw = (text(env.MF_BLOCKS_OS_IAM_URL) || "https://dev-iam.blocksdevelopers.com").replace(/\/+$/, "");
   return raw.replace(/\/api$/i, "");
+}
+
+// ------------------------------------------------------------------ calls (shared by the identity and sign-in steps)
+
+type Call = (service: "iam" | "os", method: string, p: string, b?: unknown) => Promise<Answer>;
+type Refused = (step: string, r: Answer, code: string) => JobFailure;
+interface Caller { call: Call; refused: Refused; log: (line: string) => void; label: string }
+
+/** The client's call with plain failures: an unreachable project and a refusal become JobFailures, never a body. */
+function callerFor(client: Pick<BlocksOsClient, "call">, log: (line: string) => void, label: string): Caller {
+  const call: Call = async (service, method, p, b) => {
+    try {
+      return await client.call(service, method, p, b);
+    } catch (e) {
+      if (e instanceof JobFailure) throw e;
+      log(`${label}: ${method} ${service} ${p.split("?")[0]} not reachable`);
+      throw fail("Your Blocks project could not be reached. Start it again in a few minutes.", "blocks_os.unreachable");
+    }
+  };
+  const refused: Refused = (step, r, code) => {
+    log(`${label}: ${step} refused (${why(r)})`);
+    if (r.status === 403) return fail("The Blocks account that gave the Factory access may not set up sign-in on this Blocks project. Sign in with the project's owner, then start it again.", "blocks_os.identity_forbidden");
+    return fail(SETUP_FAILED, code);
+  };
+  return { call, refused, log, label };
+}
+
+/** The role exists on the project (POST iam /iam/roles lists by slug, /iam/roles/create makes it). */
+async function ensureRoleOn(c: Caller, slug: string, description: string, what: string): Promise<void> {
+  const find = async (): Promise<boolean> => {
+    const r = await c.call("iam", "POST", "/iam/roles", { filter: { search: "", slugs: [slug] }, page: 0, pageSize: 20 });
+    if (!ok(r)) throw c.refused("listing the roles", r, "blocks_os.identity_role");
+    return rolesIn(r.json).some((x) => same(text(field(x, "slug")), slug));
+  };
+  if (await find()) return;
+  const r = await c.call("iam", "POST", "/iam/roles/create", { name: slug, slug, description, canCreateOwn: false });
+  // made at the same time by another run: the list says so
+  if (!ok(r) && !(await find())) throw c.refused(`creating the ${what}`, r, "blocks_os.identity_role");
+  if (ok(r)) c.log(`${c.label}: ${what} ${slug} created`);
+}
+
+// ------------------------------------------------------------------ sign-in on the hosted login page
+
+/** Who may get in (EnsureIdentityOptions.signIn). */
+export interface SignInWanted {
+  /** Self sign-up with email + password (default true). */
+  emailPassword: boolean;
+  /** Google / Microsoft buttons (default true: on where the project has the provider registered). */
+  google?: boolean;
+  microsoft?: boolean;
+  /** The role every new account gets (default `<name>-user`). */
+  userRole?: string;
+}
+
+export type SocialProvider = "google" | "microsoft";
+/** on: active on the login page; needs_registration: the project has no such provider (its OAuth app's client id and
+ *  secret must be added on Blocks first); off: not wanted (left as it is). */
+export type SocialState = "on" | "needs_registration" | "off";
+
+export interface SignInOutcome {
+  emailPasswordSignUp: boolean;
+  ssoSignUp: boolean;
+  userRole: string;
+  social: Record<SocialProvider, SocialState>;
+}
+
+export interface ApplySignInOptions {
+  /** The product's registry name (the user role is named after it). */
+  name: string;
+  signIn?: SignInWanted;
+  log?: (line: string) => void;
+}
+
+const SOCIAL: readonly SocialProvider[] = ["google", "microsoft"];
+
+/** GET iam /iam/signup-settings[/admin] (pure). */
+export function signUpSettingsIn(json: unknown): { email: boolean; sso: boolean; roles: string[]; permissions: string[] } {
+  const r = rec(json);
+  return {
+    email: field(r, "isEmailPasswordSignUpEnabled") === true,
+    sso: field(r, "isSSoSignUpEnabled") === true,
+    roles: strings(field(r, "defaultRolesForNewUser") ?? field(r, "defaultRolesForNewUserOnSignUp")),
+    permissions: strings(field(r, "defaultPermissionsForNewUser") ?? field(r, "defaultPermissionsForNewUserOnSignUp")),
+  };
+}
+
+/** GET iam /iam/login-policy (pure): the tenant policy, IAM's defaults (all on) for what it does not say. */
+export function loginPolicyIn(json: unknown): { allowEmbedded: boolean; allowOidc: boolean; allowPassword: boolean; allowSocial: boolean } {
+  const p = rec(field(rec(json), "loginPolicy"));
+  const on = (k: string) => field(p, k) !== false;
+  return { allowEmbedded: on("allowEmbedded"), allowOidc: on("allowOidc"), allowPassword: on("allowPassword"), allowSocial: on("allowSocial") };
+}
+
+/** The social providers of GET iam /auth/identity-providers ({data: [...]}) (pure): never a secret field. */
+export function socialProvidersIn(json: unknown): Array<{ id: string; provider: string; active: boolean; initialRoles: string[] }> {
+  const r = rec(json);
+  const rows = Array.isArray(json) ? list(json) : list(r.data ?? r.Data ?? r.identityProviders);
+  return rows
+    .filter((x) => same(text(field(x, "providerType")), "social"))
+    .map((x) => ({ id: text(field(x, "itemId")) || text(field(x, "id")), provider: text(field(x, "provider")).toLowerCase(), active: field(x, "isActive") === true, initialRoles: strings(field(x, "initialRoles")) }))
+    .filter((x) => x.id && x.provider);
+}
+
+/**
+ * Who may get in on the product tenant's hosted login page, idempotent: only what differs is written.
+ *  - email + password sign-up on (or off, as asked), every new account with the product's user role (made if missing);
+ *    SSO sign-up on when a wanted social provider is active; the roles and permissions already there are kept;
+ *  - the tenant login policy: the hosted page (OIDC), password and social sign-in turned on where needed, never off;
+ *  - Google / Microsoft: a provider the project registered is switched on and gives the user role; one it has not is
+ *    reported (`needs_registration`): Blocks has no shared registration, its client id and secret are the owner's.
+ */
+export async function applyBlocksOsSignIn(client: Pick<BlocksOsClient, "call">, o: ApplySignInOptions): Promise<SignInOutcome> {
+  const want: SignInWanted = o.signIn ?? { emailPassword: true };
+  const c = callerFor(client, o.log ?? (() => undefined), `blocks os sign-in ${o.name}`);
+  const userRole = text(want.userRole) || `${o.name}-user`;
+  if (!ROLE_RE.test(userRole)) throw fail("The product's user role name is not valid. Ask the engine team to correct it, then start it again.", "blocks_os.identity_role");
+  const wanted = (p: SocialProvider): boolean => want[p] !== false;
+  await ensureRoleOn(c, userRole, `Everyone who signs in to ${o.name}.`, "user role");
+
+  // the social providers this project registered
+  const social: Record<SocialProvider, SocialState> = { google: "off", microsoft: "off" };
+  if (SOCIAL.some(wanted)) {
+    const r = await c.call("iam", "GET", "/auth/identity-providers");
+    if (!ok(r)) throw c.refused("listing the sign-in providers", r, "blocks_os.identity_signin");
+    const providers = socialProvidersIn(r.json);
+    for (const name of SOCIAL.filter(wanted)) {
+      const p = providers.find((x) => x.provider === name && x.active) ?? providers.find((x) => x.provider === name);
+      if (!p) {
+        social[name] = "needs_registration";
+        c.log(`${c.label}: ${name} sign-in is not registered on the project (its OAuth client id and secret are needed)`);
+        continue;
+      }
+      if (!p.active) {
+        const s = await c.call("iam", "PATCH", `/auth/identity-providers/${encodeURIComponent(p.id)}/status`, { isActive: true });
+        if (!ok(s)) throw c.refused(`turning on ${name} sign-in`, s, "blocks_os.identity_signin");
+        c.log(`${c.label}: ${name} sign-in turned on`);
+      }
+      if (!p.initialRoles.some((x) => same(x, userRole))) {
+        const u = await c.call("iam", "PUT", `/auth/identity-providers/${encodeURIComponent(p.id)}`, { initialRoles: [...p.initialRoles, userRole] });
+        if (!ok(u)) throw c.refused(`giving ${name} sign-ins the user role`, u, "blocks_os.identity_signin");
+        c.log(`${c.label}: ${name} sign-ins get role ${userRole}`);
+      }
+      social[name] = "on";
+    }
+  }
+  const anySocial = SOCIAL.some((p) => social[p] === "on");
+
+  // self sign-up (the whole setting is replaced: what is there is carried)
+  const got = await c.call("iam", "GET", "/iam/signup-settings/admin");
+  if (!ok(got)) throw c.refused("reading the sign-up settings", got, "blocks_os.identity_signin");
+  const now = signUpSettingsIn(got.json);
+  const next = {
+    isEmailPasswordSignUpEnabled: want.emailPassword,
+    isSSoSignUpEnabled: now.sso || anySocial,
+    defaultRolesForNewUserOnSignUp: now.roles.some((x) => same(x, userRole)) ? now.roles : [...now.roles, userRole],
+    defaultPermissionsForNewUserOnSignUp: now.permissions,
+  };
+  if (next.isEmailPasswordSignUpEnabled !== now.email || next.isSSoSignUpEnabled !== now.sso || next.defaultRolesForNewUserOnSignUp.length !== now.roles.length) {
+    const s = await c.call("iam", "POST", "/iam/signup-settings", next);
+    if (!ok(s)) throw c.refused("saving the sign-up settings", s, "blocks_os.identity_signin");
+    c.log(`${c.label}: sign-up ${next.isEmailPasswordSignUpEnabled ? "on" : "off"} (email + password${next.isSSoSignUpEnabled ? ", SSO" : ""}), new accounts get ${userRole}`);
+  }
+
+  // the tenant login policy: on where needed, never off
+  const pol = await c.call("iam", "GET", "/iam/login-policy");
+  if (!ok(pol)) throw c.refused("reading the login policy", pol, "blocks_os.identity_signin");
+  const policy = loginPolicyIn(pol.json);
+  const wantPolicy = { ...policy, allowOidc: true, allowPassword: policy.allowPassword || want.emailPassword, allowSocial: policy.allowSocial || anySocial };
+  if (wantPolicy.allowOidc !== policy.allowOidc || wantPolicy.allowPassword !== policy.allowPassword || wantPolicy.allowSocial !== policy.allowSocial) {
+    const s = await c.call("iam", "POST", "/iam/login-policy", wantPolicy);
+    if (!ok(s)) throw c.refused("saving the login policy", s, "blocks_os.identity_signin");
+    c.log(`${c.label}: login policy updated`);
+  }
+
+  return { emailPasswordSignUp: next.isEmailPasswordSignUpEnabled, ssoSignUp: next.isSSoSignUpEnabled, userRole, social };
 }
 
 export async function ensureBlocksOsProductIdentity(o: EnsureIdentityOptions): Promise<BlocksOsProductIdentity> {
@@ -309,20 +503,7 @@ export async function ensureBlocksOsProductIdentity(o: EnsureIdentityOptions): P
     cur.at = new Date(now()).toISOString();
     store.write({ ...cur });
   };
-  const call = async (service: "iam" | "os", method: string, p: string, b?: unknown): Promise<Answer> => {
-    try {
-      return await client.call(service, method, p, b);
-    } catch (e) {
-      if (e instanceof JobFailure) throw e;
-      log(`${label}: ${method} ${service} ${p.split("?")[0]} not reachable`);
-      throw fail("Your Blocks project could not be reached. Start it again in a few minutes.", "blocks_os.unreachable");
-    }
-  };
-  const refused = (step: string, r: Answer, code: string): JobFailure => {
-    log(`${label}: ${step} refused (${why(r)})`);
-    if (r.status === 403) return fail("The Blocks account that gave the Factory access may not set up sign-in on this Blocks project. Sign in with the project's owner, then start it again.", "blocks_os.identity_forbidden");
-    return fail(SETUP_FAILED, code);
-  };
+  const { call, refused } = callerFor(client, log, label);
 
   // 1. the app's domain and the API base URL the console shows for it
   const wanted = normaliseDomain(text(o.appDomain)) || normaliseDomain(client.domain) || cur.appDomain;
@@ -407,18 +588,8 @@ export async function ensureBlocksOsProductIdentity(o: EnsureIdentityOptions): P
   save();
 
   // 4. the server's service identity, carrying the service role
-  const ensureRole = async (): Promise<void> => {
-    const find = async (): Promise<boolean> => {
-      const r = await call("iam", "POST", "/iam/roles", { filter: { search: "", slugs: [serviceRole] }, page: 0, pageSize: 20 });
-      if (!ok(r)) throw refused("listing the roles", r, "blocks_os.identity_role");
-      return rolesIn(r.json).some((x) => same(text(field(x, "slug")), serviceRole));
-    };
-    if (await find()) return;
-    const r = await call("iam", "POST", "/iam/roles/create", { name: serviceRole, slug: serviceRole, description: `The ${o.name} server's service identity: every data table is locked to it.`, canCreateOwn: false });
-    // made at the same time by another run: the list says so
-    if (!ok(r) && !(await find())) throw refused("creating the service role", r, "blocks_os.identity_role");
-    if (ok(r)) log(`${label}: service role ${serviceRole} created`);
-  };
+  const ensureRole = (): Promise<void> =>
+    ensureRoleOn({ call, refused, log, label }, serviceRole, `The ${o.name} server's service identity: every data table is locked to it.`, "service role");
 
   const credentialName = `${o.name}-server`;
   const listed = await call("iam", "GET", "/auth/client-credentials");
@@ -470,7 +641,10 @@ export async function ensureBlocksOsProductIdentity(o: EnsureIdentityOptions): P
     log(`${label}: service identity created`);
   }
 
-  // 5. the session secret: made once, kept
+  // 5. who may get in on the hosted login page: sign-up with the product's user role, Google / Microsoft where registered
+  const signIn = await applyBlocksOsSignIn(client, { name: o.name, ...(o.signIn ? { signIn: o.signIn } : {}), log });
+
+  // 6. the session secret: made once, kept
   if (secrets.sessionSecret.length < 32) secrets = { ...secrets, sessionSecret: newSecret() };
   save();
 
@@ -485,5 +659,6 @@ export async function ensureBlocksOsProductIdentity(o: EnsureIdentityOptions): P
     serviceClientSecret: secrets.serviceClientSecret,
     serviceRole,
     sessionSecret: secrets.sessionSecret,
+    signIn,
   };
 }

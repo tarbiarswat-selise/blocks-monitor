@@ -440,9 +440,13 @@ export function createBlocksHost(o: {
   const svcRaw = svcTokens ? createRawGateway({ env, sdk: defaultSdk, tokens: svcTokens }) : null;
   /** The engine grant on a person's own Blocks OS project (server/blocks/engineGrant.ts): impersonation with a fresh,
    *  dedicated sign-in, sealed with MF_BLOCKS_OS_GRANT_KEY onto the Project row. Off without the key. */
+  /** The engine's own OIDC client on the platform tenant (MF_BLOCKS_OS_ENGINE_CLIENT_ID); until one is registered the web
+   *  app's client is used, and a later sign-in in the same browser can end the grant (the person signs in again). */
+  const engineClientId = o.env.MF_BLOCKS_OS_ENGINE_CLIENT_ID || o.env.MF_BLOCKS_OS_CLIENT_ID || oidcClientId;
+  if (!o.env.MF_BLOCKS_OS_ENGINE_CLIENT_ID && o.env.MF_BLOCKS_OS_GRANT_KEY) console.warn("[engine-grant] MF_BLOCKS_OS_ENGINE_CLIENT_ID is not set: engine grants share the web app's sign-in client and end at the next sign-in in that browser");
   const engineGrants = createEngineGrants({
     oidcBase: o.env.MF_BLOCKS_OS_IAM_URL || oidcBase, rootKey: o.env.MF_BLOCKS_OS_ROOT_KEY || iamXBlocksKey,
-    clientId: o.env.MF_BLOCKS_OS_CLIENT_ID || oidcClientId, key: o.env.MF_BLOCKS_OS_GRANT_KEY || "", svcRaw,
+    clientId: engineClientId, key: o.env.MF_BLOCKS_OS_GRANT_KEY || "", svcRaw,
     warn: (line) => console.warn(line),
   });
   const publicPlans = createPublicPlansHandler({
@@ -906,7 +910,9 @@ export function createBlocksHost(o: {
     Promise<{ ok: true; target: string } | { ok: false; status: number; code: string }> {
     const iamUrl = new URL("/api/idp/initiate", oidcBase);
     iamUrl.searchParams.set("x-blocks-key", iamXBlocksKey);
-    iamUrl.searchParams.set("clientId", oidcClientId);
+    // An engine grant signs in with the engine's own OIDC client: Blocks IAM ends every other token of the same user,
+    // client and browser session at each new sign-in, so sharing the web app's client would cancel the grant.
+    iamUrl.searchParams.set("clientId", grant ? engineClientId : oidcClientId);
     iamUrl.searchParams.set("redirectUri", redirectUri);
     if (flow) iamUrl.searchParams.set("flow", flow);
     try {

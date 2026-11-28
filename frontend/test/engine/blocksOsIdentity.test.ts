@@ -7,7 +7,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { decryptGrant } from "../../functions/_lib/blocksOsGrant.ts";
 import {
-  ensureBlocksOsProductIdentity, factoryJsonIdentityStore, identityAad, IDENTITY_KEY, loginClientChange, pickApplication, setupGuideApps,
+  applyBlocksOsSignIn, ensureBlocksOsProductIdentity, factoryJsonIdentityStore, loginPolicyIn, signUpSettingsIn, socialProvidersIn, identityAad, IDENTITY_KEY, loginClientChange, pickApplication, setupGuideApps,
 } from "../../server/local/engine/official/blocksOsIdentity.ts";
 import { JobFailure } from "../../server/local/engine/run.ts";
 import { ENV, KEY, PROJECT, TENANT } from "./blocksOsFakes.ts";
@@ -16,7 +16,7 @@ type Row = Record<string, unknown>;
 const DOMAIN = "https://dcbxdo-euekj.dev.slsblx.com";
 const API = "https://blocksapi.dev.slsblx.com";
 
-function fakeIam(o: { oidcEnabled?: boolean; forbidCredentials?: boolean; guideDown?: boolean; apps?: Row[] } = {}) {
+function fakeIam(o: { oidcEnabled?: boolean; forbidCredentials?: boolean; guideDown?: boolean; apps?: Row[]; forbidSignUp?: boolean } = {}) {
   const calls: Array<{ service: string; method: string; path: string; body?: Row }> = [];
   const state = {
     config: { itemId: "cfg-1", isOidcEnabled: o.oidcEnabled ?? false, accessTokenValidForNumberMinutes: 7, accountActivationPath: "activate/" } as Row,
@@ -24,6 +24,9 @@ function fakeIam(o: { oidcEnabled?: boolean; forbidCredentials?: boolean; guideD
     roles: [] as Row[],
     creds: [] as Row[],
     secrets: new Map<string, string>(),
+    signUp: { isEmailPasswordSignUpEnabled: false, isSSoSignUpEnabled: false, defaultRolesForNewUserOnSignUp: [] as string[], defaultPermissionsForNewUserOnSignUp: [] as string[] } as Row,
+    policy: { allowEmbedded: true, allowOidc: true, allowPassword: true, allowSocial: true } as Row,
+    providers: [] as Row[],
     n: 0,
   };
   const answer = (status: number, json: unknown) => ({ status, json });
@@ -80,6 +83,28 @@ function fakeIam(o: { oidcEnabled?: boolean; forbidCredentials?: boolean; guideD
         state.secrets.set(id, secret);
         return answer(200, { isSuccess: true, itemId: id, clientSecret: secret });
       }
+      if (p === "/iam/signup-settings/admin" && method === "GET") {
+        const u = state.signUp;
+        return answer(200, { isSignUpEnable: u.isEmailPasswordSignUpEnabled || u.isSSoSignUpEnabled, isEmailPasswordSignUpEnabled: u.isEmailPasswordSignUpEnabled, isSSoSignUpEnabled: u.isSSoSignUpEnabled, defaultRolesForNewUser: u.defaultRolesForNewUserOnSignUp, defaultPermissionsForNewUser: u.defaultPermissionsForNewUserOnSignUp });
+      }
+      if (p === "/iam/signup-settings" && method === "POST") {
+        if (o.forbidSignUp) return answer(403, { isSuccess: false, errors: { access_grant: "system_user_only" } });
+        state.signUp = { ...b };
+        return answer(200, { isSuccess: true, itemId: "cfg-1" });
+      }
+      if (p === "/iam/login-policy" && method === "GET") return answer(200, { isSuccess: true, loginPolicy: state.policy });
+      if (p === "/iam/login-policy" && method === "POST") {
+        state.policy = { ...b };
+        return answer(200, { isSuccess: true });
+      }
+      if (p === "/auth/identity-providers" && method === "GET") return answer(200, { isSuccess: true, data: state.providers.map((x) => ({ ...x, clientSecret: "" })) });
+      const idp = /^\/auth\/identity-providers\/([^/]+)(\/status)?$/.exec(p);
+      if (idp && (method === "PATCH" || method === "PUT")) {
+        const x = state.providers.find((y) => y.itemId === decodeURIComponent(idp[1]!));
+        if (!x) return answer(400, { isSuccess: false });
+        Object.assign(x, b);
+        return answer(200, { isSuccess: true });
+      }
       const rot = /^\/auth\/client-credentials\/([^/]+)\/rotate-secret$/.exec(p);
       if (rot && method === "POST") {
         const secret = `rotated-${++state.n}`;
@@ -127,7 +152,7 @@ describe("ensureBlocksOsProductIdentity", () => {
       externalDiscoveryEndpoint: `https://iam.test/${TENANT}/.well-known/openid-configuration`, clientName: "ludo-star-ab12cd-web",
     });
     // the role first, then the credential carrying it
-    expect(iam.state.roles).toEqual([{ slug: "ludo-service", name: "ludo-service" }]);
+    expect(iam.state.roles).toEqual([{ slug: "ludo-service", name: "ludo-service" }, { slug: "ludo-star-ab12cd-user", name: "ludo-star-ab12cd-user" }]);
     expect(iam.state.creds[0]).toMatchObject({ name: "ludo-star-ab12cd-server", isActive: true, roles: ["ludo-service"], permissions: [], accessTokenValidForNumberMinutes: 15 });
     // state: ids in the clear, secrets sealed to the project + tenant; the other keys kept
     const raw = fs.readFileSync(path.join(dir, "factory.json"), "utf8");
@@ -169,7 +194,7 @@ describe("ensureBlocksOsProductIdentity", () => {
     expect(save).not.toHaveProperty("clientSecret");
     expect(iam.state.creds[0]).toMatchObject({ isActive: true, roles: ["reader", "ludo-star-ab12cd-service"], permissions: ["p1"], accessTokenValidForNumberMinutes: 30 });
     expect(iam.calls.some((c) => c.path === "/auth/config" && c.method === "POST")).toBe(false);
-    expect(iam.calls.some((c) => c.path === "/iam/roles/create")).toBe(false);
+    expect(iam.calls.some((c) => c.path === "/iam/roles/create" && c.body?.slug === "ludo-star-ab12cd-service")).toBe(false);
   });
 
   it("recreates a credential deleted on Blocks and keeps the session secret", async () => {
@@ -219,6 +244,76 @@ describe("ensureBlocksOsProductIdentity", () => {
     const all = lines.join("\n");
     expect(all).not.toContain(id.serviceClientSecret);
     expect(all).not.toContain(id.sessionSecret);
+  });
+});
+
+describe("applyBlocksOsSignIn", () => {
+  const NAME = "ludo-star-ab12cd";
+  const signIn = (iam: ReturnType<typeof fakeIam>, extra: Partial<Parameters<typeof applyBlocksOsSignIn>[1]> = {}) => applyBlocksOsSignIn(iam.client, { name: NAME, ...extra });
+
+  it("opens email + password sign-up with the product's user role and reports Google / Microsoft as needing registration", async () => {
+    const iam = fakeIam();
+    const out = await signIn(iam);
+    expect(out).toEqual({ emailPasswordSignUp: true, ssoSignUp: false, userRole: `${NAME}-user`, social: { google: "needs_registration", microsoft: "needs_registration" } });
+    expect(iam.state.roles).toEqual([{ slug: `${NAME}-user`, name: `${NAME}-user` }]);
+    expect(iam.state.signUp).toEqual({ isEmailPasswordSignUpEnabled: true, isSSoSignUpEnabled: false, defaultRolesForNewUserOnSignUp: [`${NAME}-user`], defaultPermissionsForNewUserOnSignUp: [] });
+    // the policy already allows all of it: not written
+    expect(iam.calls.some((c) => c.path === "/iam/login-policy" && c.method === "POST")).toBe(false);
+    expect(iam.calls.some((c) => c.path.startsWith("/auth/identity-providers/"))).toBe(false);
+  });
+
+  it("is idempotent and keeps the roles and permissions already set", async () => {
+    const iam = fakeIam();
+    iam.state.roles.push({ slug: `${NAME}-user` });
+    iam.state.signUp = { isEmailPasswordSignUpEnabled: false, isSSoSignUpEnabled: false, defaultRolesForNewUserOnSignUp: ["player"], defaultPermissionsForNewUserOnSignUp: ["p1"] };
+    await signIn(iam);
+    expect(iam.state.signUp).toMatchObject({ isEmailPasswordSignUpEnabled: true, defaultRolesForNewUserOnSignUp: ["player", `${NAME}-user`], defaultPermissionsForNewUserOnSignUp: ["p1"] });
+    const before = iam.calls.length;
+    await signIn(iam);
+    expect(iam.calls.slice(before).filter((c) => c.method !== "GET" && c.path !== "/iam/roles")).toEqual([]);
+  });
+
+  it("switches on a registered Google provider, gives it the user role, opens SSO sign-up and social login", async () => {
+    const iam = fakeIam();
+    iam.state.policy = { allowEmbedded: true, allowOidc: false, allowPassword: false, allowSocial: false };
+    iam.state.providers.push(
+      { itemId: "g1", provider: "google", providerType: "social", isActive: false, initialRoles: ["x"], clientId: "g-client" },
+      { itemId: "o1", provider: "okta", providerType: "enterprise", isActive: true },
+    );
+    const out = await signIn(iam);
+    expect(out.social).toEqual({ google: "on", microsoft: "needs_registration" });
+    expect(out.ssoSignUp).toBe(true);
+    expect(iam.state.providers[0]).toMatchObject({ isActive: true, initialRoles: ["x", `${NAME}-user`] });
+    expect(iam.calls.find((c) => c.method === "PUT")!.body).toEqual({ initialRoles: ["x", `${NAME}-user`] });
+    expect(iam.state.signUp).toMatchObject({ isEmailPasswordSignUpEnabled: true, isSSoSignUpEnabled: true });
+    expect(iam.state.policy).toEqual({ allowEmbedded: true, allowOidc: true, allowPassword: true, allowSocial: true });
+  });
+
+  it("follows what the product asks for: no providers looked up when none is wanted, email sign-up off on request", async () => {
+    const iam = fakeIam();
+    iam.state.signUp = { isEmailPasswordSignUpEnabled: true, isSSoSignUpEnabled: false, defaultRolesForNewUserOnSignUp: [], defaultPermissionsForNewUserOnSignUp: [] };
+    const out = await signIn(iam, { signIn: { emailPassword: false, google: false, microsoft: false, userRole: "player" } });
+    expect(out).toEqual({ emailPasswordSignUp: false, ssoSignUp: false, userRole: "player", social: { google: "off", microsoft: "off" } });
+    expect(iam.calls.some((c) => c.path === "/auth/identity-providers")).toBe(false);
+    expect(iam.state.signUp).toMatchObject({ isEmailPasswordSignUpEnabled: false, defaultRolesForNewUserOnSignUp: ["player"] });
+    await expect(signIn(fakeIam(), { signIn: { emailPassword: true, userRole: "bad role!" } })).rejects.toMatchObject({ code: "blocks_os.identity_role" });
+  });
+
+  it("says plainly when the account may not change sign-up", async () => {
+    await expect(signIn(fakeIam({ forbidSignUp: true }))).rejects.toMatchObject({ code: "blocks_os.identity_forbidden" });
+  });
+
+  it("runs inside ensureBlocksOsProductIdentity and is returned with the identity", async () => {
+    const iam = fakeIam();
+    const id = await run(iam, tmp(), { signIn: { emailPassword: true, microsoft: false } });
+    expect(id.signIn).toEqual({ emailPasswordSignUp: true, ssoSignUp: false, userRole: `${NAME}-user`, social: { google: "needs_registration", microsoft: "off" } });
+    expect(iam.state.signUp).toMatchObject({ isEmailPasswordSignUpEnabled: true });
+  });
+
+  it("reads the IAM answers", () => {
+    expect(signUpSettingsIn({ isEmailPasswordSignUpEnabled: true, isSSoSignUpEnabled: false, defaultRolesForNewUser: ["a"], defaultPermissionsForNewUser: null })).toEqual({ email: true, sso: false, roles: ["a"], permissions: [] });
+    expect(loginPolicyIn({ isSuccess: true, loginPolicy: { allowSocial: false } })).toEqual({ allowEmbedded: true, allowOidc: true, allowPassword: true, allowSocial: false });
+    expect(socialProvidersIn({ data: [{ itemId: "m", provider: "Microsoft", providerType: "social", isActive: true, clientSecret: "s" }, { itemId: "b", provider: "blocks", providerType: "blocks-oidc" }] })).toEqual([{ id: "m", provider: "microsoft", active: true, initialRoles: [] }]);
   });
 });
 
