@@ -464,3 +464,12 @@ describe("Blocks OS release pieces", () => {
     expect(usesBlocksOs({ BlocksProjectRef: TENANT }, { MF_BLOCKS_OS: "true" })).toBe(false);
   });
 });
+
+describe("build settings of a public product", () => {
+  it("carry no login settings and still pass the completeness check", async () => {
+    const { appBuildArgs } = await import("../../server/local/engine/official/blocksOsRelease.ts");
+    const args = appBuildArgs({ access: "public", oidcClientId: "", apiBaseUrl: "https://api.example", appDomain: "https://app.example", serviceClientId: "svc", serviceClientSecret: "s", sessionSecret: "x" } as never, { tenantId: "Dabc", appDomain: "https://app.example", env: {} });
+    expect(Object.keys(args).some((k) => k.startsWith("VITE_BLOCKS_OIDC"))).toBe(false);
+    expect(args.BLOCKS_CLIENT_ID).toBe("svc");
+  });
+});

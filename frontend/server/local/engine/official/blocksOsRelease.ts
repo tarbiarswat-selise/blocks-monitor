@@ -487,7 +487,7 @@ export async function pointAppAtBlocksOs(exec: Exec, repoPath: string, log: (lin
 /** The product's Blocks identity (blocksOsIdentity.ts ensureBlocksOsProductIdentity): its public login client and
  *  scope, its service identity (client credentials), its session secret, the project's API base URL, the login host
  *  and the app's address. */
-export type ProductIdentity = Pick<BlocksOsProductIdentity, "oidcClientId" | "serviceClientId" | "serviceClientSecret" | "sessionSecret" | "apiBaseUrl" | "appDomain"> & Partial<Pick<BlocksOsProductIdentity, "oidcUrl" | "oidcScope">>;
+export type ProductIdentity = Pick<BlocksOsProductIdentity, "oidcClientId" | "serviceClientId" | "serviceClientSecret" | "sessionSecret" | "apiBaseUrl" | "appDomain"> & Partial<Pick<BlocksOsProductIdentity, "oidcUrl" | "oidcScope" | "access">>;
 export type ProductIdentityFn = (o: EnsureIdentityOptions) => Promise<ProductIdentity>;
 
 /** The build arguments the app template declares (templates/app/Dockerfile), public ones first. */
@@ -528,6 +528,8 @@ export function appBuildArgs(id: ProductIdentity, o: { tenantId: string; appDoma
     SESSION_SECRET: id.sessionSecret,
     APP_ORIGINS: origins.join(","),
   };
+  // a public product has no sign-in: it gets no login settings at all (an empty client id would be read as a login)
+  if (id.access === "public") for (const k of ["VITE_BLOCKS_OIDC_URL", "VITE_BLOCKS_OIDC_CLIENT_ID", "VITE_BLOCKS_OIDC_SCOPE"]) delete out[k];
   const missing = Object.entries(out).filter(([k, v]) => !v && k !== "APP_ORIGINS").map(([k]) => k);
   if (missing.length) throw new JobFailure(`The app's Blocks settings are incomplete (${missing.join(", ")}), so it was not deployed. Ask the engine team to look into it.`, "blocks_os.build_args");
   return out;
