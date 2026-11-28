@@ -17,6 +17,7 @@ import { detailsFromRow } from "../../src/domain/setupDetails.ts";
 import { parseProductPrototype } from "../../src/domain/factoryDesign";
 import { briefFactsOf } from "../../src/domain/projectBrief";
 import { currencyCodeIn } from "./currency.ts";
+import { productTenantOf } from "../blocks/blocksOs/productTenant.ts";
 import { resolveProjectFacts, type FactAnswer, type FactConflict, type ProjectFacts } from "./facts.ts";
 import { confirmedIdOf, effectiveAnswers } from "./answers.ts";
 import { feedbackSectionOf, type FeedbackSection } from "./feedbackContext.ts";
@@ -317,6 +318,7 @@ export function buildSections(i: SnapshotInput): Sections {
   // the same reading as kinds/analysis/setup.ts setupOf (without the test environment and the run instructions): the
   // description, goal and users wherever they are recorded (the Project brief note, the business analyst's answers)
   const d = detailsFromRow(row);
+  const product = productTenantOf(row);
   const approver = str(row.ApprovalOwnerUserId);
   const about = briefFactsOf(p);
   const s = {
@@ -359,9 +361,11 @@ export function buildSections(i: SnapshotInput): Sections {
     scopeLockedAt: str(row.ScopeLockedAt),
     currency: "",
     facts: {},
-    blocksProjectId: str(row.BlocksProjectRef),
-    blocksProjectDomain: str(row.BlocksProjectDomain),
-    blocksProvisioningStatus: str(row.BlocksProvisioningStatus),
+    // the product's Blocks project as the engine builds on it (productTenantOf: the linked Blocks OS project or the
+    // provisioned one); never the grant
+    blocksProjectId: product.tenantId,
+    blocksProjectDomain: product.domain,
+    blocksProvisioningStatus: product.mode === "blocksOs" ? (product.ready ? "ready" : product.waiting) : str(row.BlocksProvisioningStatus),
   };
 
   const notes: NoteItem[] = p.notes().map((n) => ({

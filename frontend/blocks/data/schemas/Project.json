@@ -530,6 +530,38 @@
       "isPIIData": false,
       "isUniqueData": false,
       "description": "Domain of the linked Blocks OS project, when Blocks returns one."
+    },
+    {
+      "name": "BlocksOsGrantCiphertext",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "Engine grant on the linked Blocks OS project: AES-256-GCM sealed impersonation tokens (MF_BLOCKS_OS_GRANT_KEY). Written by the web server and the engine only; never readable by people."
+    },
+    {
+      "name": "BlocksOsGrantStatus",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "State of the engine grant: active, expired, refused or empty."
+    },
+    {
+      "name": "BlocksOsGrantAt",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "ISO time the engine grant was made or last renewed."
+    },
+    {
+      "name": "BlocksOsDeployState",
+      "type": "String",
+      "isArray": false,
+      "isPIIData": false,
+      "isUniqueData": false,
+      "description": "JSON of the engine's deploy on the linked Blocks OS project: repoId, repoFullName, repoUrl, buildId, status, url, at, error."
     }
   ]
 }

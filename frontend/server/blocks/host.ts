@@ -31,6 +31,8 @@ import { createGithubIntegration } from "./github.ts";
 import { createGithubStore } from "./githubStore.ts";
 import { githubTokenKey } from "./githubCrypto.ts";
 import { createPurgeWorker, type PurgeModuleLike } from "../fnHost/purgeWorker.ts";
+import { createEngineGrants } from "./engineGrant.ts";
+import { BLOCKS_OS_SECRET_FIELDS } from "../../functions/_lib/blocksOsGrant.ts";
 
 type Next = (error?: unknown) => void;
 type Handler = (req: IncomingMessage, res: ServerResponse, next: Next) => void;
@@ -436,6 +438,13 @@ export function createBlocksHost(o: {
    *  answer carries the public plan fields only). Without the service credential it answers 503 and the page shows
    *  its default plans. */
   const svcRaw = svcTokens ? createRawGateway({ env, sdk: defaultSdk, tokens: svcTokens }) : null;
+  /** The engine grant on a person's own Blocks OS project (server/blocks/engineGrant.ts): impersonation with a fresh,
+   *  dedicated sign-in, sealed with MF_BLOCKS_OS_GRANT_KEY onto the Project row. Off without the key. */
+  const engineGrants = createEngineGrants({
+    oidcBase: o.env.MF_BLOCKS_OS_IAM_URL || oidcBase, rootKey: o.env.MF_BLOCKS_OS_ROOT_KEY || iamXBlocksKey,
+    clientId: o.env.MF_BLOCKS_OS_CLIENT_ID || oidcClientId, key: o.env.MF_BLOCKS_OS_GRANT_KEY || "", svcRaw,
+    warn: (line) => console.warn(line),
+  });
   const publicPlans = createPublicPlansHandler({
     raw: svcRaw ?? { findAll: async () => { throw new Error("service_not_configured"); } },
     utilities: svcTokens ? createUtilitiesAccess({ env: { ...env, utilitiesBase: utilitiesBaseOf(o.env.MF_BLOCKS_UTILITIES_BASE) }, sdk: defaultSdk, tokens: svcTokens }) : null,
@@ -508,7 +517,19 @@ export function createBlocksHost(o: {
   // workspace row carries) or, for per-person rows, when it is the caller's own (UserId). Super admins read the
   // platform unscoped, except the secret schemas and fields.
   const DENIED_SCHEMAS = new Set(["GithubConnection", "AiAccount"]);
-  const DENIED_FIELDS: Record<string, readonly string[]> = { Payment: ["ProviderRef"] };
+  const DENIED_FIELDS: Record<string, readonly string[]> = { Payment: ["ProviderRef"], Project: BLOCKS_OS_SECRET_FIELDS };
+  /** True when a { schema, fields, filter, sort } read names a field nobody may read through the BFF. */
+  function usesDeniedField(raw: unknown): boolean {
+    if (!isRecord(raw)) return false;
+    const denied = DENIED_FIELDS[text(raw.schema)] ?? [];
+    if (denied.length === 0) return false;
+    const used = [
+      ...(Array.isArray(raw.fields) ? raw.fields.map(String) : []),
+      ...(Array.isArray(raw.filter) ? raw.filter.map((c) => text(isRecord(c) ? c.field : "")) : []),
+      ...(Array.isArray(raw.sort) ? raw.sort.map((s) => text(isRecord(s) ? s.field : "")) : []),
+    ];
+    return used.some((name) => denied.includes(name));
+  }
   const OPEN_SCHEMAS = new Set(["Plan"]);
   function scopeOidcRead(raw: unknown, context: FnContext, cat: S1Catalog): unknown | null {
     if (!isRecord(raw)) return null;
@@ -519,7 +540,7 @@ export function createBlocksHost(o: {
       ...(Array.isArray(raw.filter) ? raw.filter.map((c) => text(isRecord(c) ? c.field : "")) : []),
       ...(Array.isArray(raw.sort) ? raw.sort.map((s) => text(isRecord(s) ? s.field : "")) : []),
     ]);
-    if ((DENIED_FIELDS[schema] ?? []).some((name) => used.has(name))) return null;
+    if ((DENIED_FIELDS[schema] ?? []).some((name) => used.has(name)) || usesDeniedField(raw)) return null;
     if (context.roles.includes("mf-super-admin") || OPEN_SCHEMAS.has(schema)) return raw;
     const known = cat.get(schema);
     if (!known) return null;
@@ -537,6 +558,8 @@ export function createBlocksHost(o: {
     const cat = catalog();
     const parsed = validateDataRequest(body, cat);
     if (!parsed.ok) return { ok: false, status: 400 };
+    // Secret fields stay unreadable for Factory-tenant tokens too (the gateway's row rules do not cover single fields).
+    if (!projectTenant && caller.kind === "factory" && (body as { reads: unknown[] }).reads.some(usesDeniedField)) return { ok: false, status: 403 };
     if (projectTenant || caller.kind === "factory") {
       const sdk = createBlocksClient({ apiUrl: env.apiUrl, xBlocksKey: projectTenant ?? env.tenant, accessToken: caller.token, fetch: fetchWithTimeout(DATA_CALL_TIMEOUT_MS) });
       return { ok: true, reads: parsed.reads, run: () => runReads(sdk, parsed.reads) };
@@ -756,6 +779,58 @@ export function createBlocksHost(o: {
       return send(res, 200, { ok: true, data: { linked: true } });
     })().catch(() => send(res, 503, { ok: false, error: { code: "unavailable" } }));
   };
+  /** The Project row an engine grant is for, when the caller may read it: its Blocks OS link and grant state. */
+  async function grantProjectRow(madpProjectId: string, context: FnContext):
+    Promise<{ ok: true; tenantId: string; status: string } | { ok: false; status: number; code: string }> {
+    if (!svcRaw) return { ok: false, status: 503, code: "service_not_configured" };
+    const row = await svcRaw.get("Project", madpProjectId, ["ItemId", "ReaderIds", "BlocksOsProjectRef", "BlocksOsGrantStatus"]).catch(() => undefined);
+    if (row === undefined) return { ok: false, status: 503, code: "unavailable" };
+    const readers = Array.isArray(row?.ReaderIds) ? row!.ReaderIds as unknown[] : [];
+    if (!row || (!readers.includes(context.userId) && !context.roles.includes("mf-super-admin"))) return { ok: false, status: 404, code: "not_found" };
+    const tenantId = text(row.BlocksOsProjectRef).trim();
+    if (!tenantId) return { ok: false, status: 409, code: "no_blocks_project" };
+    return { ok: true, tenantId, status: text(row.BlocksOsGrantStatus) };
+  }
+  /** POST /api/blocks-project/engine-grant { madpProjectId }: makes sure the MADP engine may act on the Factory project's
+   *  linked Blocks OS project (the UI asks before "Start the build"). Answers { ok, data: { status: "active" } } when the
+   *  grant is in place, or { ok, data: { status: "sign_in", redirectUri } }: a short sign-in at the IAM whose fresh tokens
+   *  make the grant (impersonation consumes the tokens it is given, so the person's own session is never used).
+   *  Errors: no_blocks_project (409), not_found (404), not_configured (503), sign_in_again (401). */
+  const blocksProjectEngineGrant: Handler = (req, res, next) => {
+    if ((req.url ?? "").split("?")[0] !== "/api/blocks-project/engine-grant" || req.method !== "POST") return next();
+    void (async () => {
+      if (!writeOk(req)) return send(res, 403, { ok: false, error: { code: "forbidden" } });
+      const caller = await blocksOsCaller(req, res);
+      if (!caller) return;
+      const parsed = await jsonBody(req);
+      if (!parsed.ok) return send(res, parsed.status, { ok: false, error: { code: "invalid_input" } });
+      const b = parsed.value;
+      if (!isRecord(b) || !Object.keys(b).every((k) => k === "madpProjectId")) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
+      const madpProjectId = text(b.madpProjectId);
+      if (!ITEM_ID.test(madpProjectId)) return send(res, 400, { ok: false, error: { code: "invalid_input" } });
+      const row = await grantProjectRow(madpProjectId, caller.context);
+      if (!row.ok) return send(res, row.status, { ok: false, error: { code: row.code } });
+      if (!engineGrants.configured || !oidc) return send(res, 503, { ok: false, error: { code: "not_configured" } });
+      if (row.status === "active") return send(res, 200, { ok: true, data: { status: "active" } });
+      const started = await iamInitiate(res, `${o.appOrigin}/login/callback`, "", { madpProjectId, tenantId: row.tenantId, userId: caller.context.userId });
+      if (!started.ok) return send(res, started.status, { ok: false, error: { code: started.code } });
+      return send(res, 200, { ok: true, data: { status: "sign_in", redirectUri: started.target } });
+    })().catch(() => send(res, 503, { ok: false, error: { code: "unavailable" } }));
+  };
+  /** The callback of an engine-grant sign-in: same person, same project link, then the impersonation. No session change. */
+  async function finishGrantSignIn(res: ServerResponse, grant: PendingGrant, tokens: { accessToken: string; refreshToken: string }, claims: OidcClaims) {
+    const context = await verify(tokens.accessToken);
+    if (context.userId !== grant.userId) return send(res, 403, { ok: false, error: { code: "sign_in_again" } });
+    const row = await grantProjectRow(grant.madpProjectId, context);
+    if (!row.ok) return send(res, row.status, { ok: false, error: { code: row.code } });
+    if (row.tenantId !== grant.tenantId) return send(res, 409, { ok: false, error: { code: "no_blocks_project" } });
+    const made = await engineGrants.grant(grant.madpProjectId, grant.tenantId, { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken, userId: claims.sub });
+    if (!made.ok) {
+      const status = made.code === "unavailable" || made.code === "not_configured" ? 503 : made.code === "sign_in_again" ? 401 : 403;
+      return send(res, status, { ok: false, error: { code: made.code } });
+    }
+    return send(res, 200, { ok: true, data: { purpose: "engine-grant", madpProjectId: grant.madpProjectId, status: made.status } });
+  }
   /** POST /api/blocks-project/add-asset { tenantGroupId, resource: { resourceId, name, link } }: connects a GitHub repo
    *  to the caller's Blocks project. */
   const blocksProjectAddAsset: Handler = (req, res, next) => {
@@ -821,9 +896,35 @@ export function createBlocksHost(o: {
 
   /** A pending sign-in: the IAM state, bound to this browser by an HttpOnly cookie (login CSRF), valid 10 minutes. */
   const LOGIN_COOKIE = "mf_oidc_login";
-  const pendingLogins = new Map<string, { nonceHash: string; at: number }>();
+  /** `grant`: this sign-in only makes the engine grant of that project for that Factory person; it never opens a session. */
+  type PendingGrant = { madpProjectId: string; tenantId: string; userId: string };
+  const pendingLogins = new Map<string, { nonceHash: string; at: number; grant?: PendingGrant }>();
   const PENDING_MS = 10 * 60_000;
   const sha = (v: string) => createHash("sha256").update(v).digest("hex");
+  /** Asks the IAM for its sign-in address and binds the state to this browser (cookie). */
+  async function iamInitiate(res: ServerResponse, redirectUri: string, flow: string, grant?: PendingGrant):
+    Promise<{ ok: true; target: string } | { ok: false; status: number; code: string }> {
+    const iamUrl = new URL("/api/idp/initiate", oidcBase);
+    iamUrl.searchParams.set("x-blocks-key", iamXBlocksKey);
+    iamUrl.searchParams.set("clientId", oidcClientId);
+    iamUrl.searchParams.set("redirectUri", redirectUri);
+    if (flow) iamUrl.searchParams.set("flow", flow);
+    try {
+      const upstream = await fetch(iamUrl.toString(), { method: "GET", headers: { accept: "application/json", "x-blocks-key": iamXBlocksKey }, signal: AbortSignal.timeout(12_000) });
+      if (!upstream.ok) return { ok: false, status: upstream.status >= 500 ? 502 : upstream.status, code: "iam_refused" };
+      const body = await upstream.json().catch(() => null) as { redirect_uri?: unknown } | null;
+      const target = text(body?.redirect_uri);
+      let state = "";
+      try { const t = new URL(target); if (t.origin === new URL(oidcBase).origin) state = t.searchParams.get("state") ?? ""; } catch { state = ""; }
+      if (!state) return { ok: false, status: 502, code: "iam_unavailable" };
+      const nonce = randomBytes(32).toString("hex");
+      for (const [k, v] of pendingLogins) if (Date.now() - v.at > PENDING_MS) pendingLogins.delete(k);
+      if (pendingLogins.size > 5000) pendingLogins.delete(pendingLogins.keys().next().value!);
+      pendingLogins.set(state, { nonceHash: sha(nonce), at: Date.now(), ...(grant ? { grant } : {}) });
+      appendCookie(res, `${LOGIN_COOKIE}=${nonce}; Path=/api/idp; HttpOnly; Secure; SameSite=Lax; Max-Age=${PENDING_MS / 1000}`);
+      return { ok: true, target };
+    } catch { return { ok: false, status: 503, code: "iam_unavailable" }; }
+  }
   function appendCookie(res: ServerResponse, cookie: string) {
     const current = res.getHeader("set-cookie");
     const existing = Array.isArray(current) ? current : current === undefined ? [] : [String(current)];
@@ -849,26 +950,9 @@ export function createBlocksHost(o: {
         if (!redirectUri.startsWith(`${o.appOrigin}/`)) return send(res, 400, { ok: false, error: { code: "invalid_redirect" } });
         const flow = url.searchParams.get("flow") || "";
         if (flow && flow !== "signup") return send(res, 400, { ok: false, error: { code: "invalid_input" } });
-        const iamUrl = new URL("/api/idp/initiate", oidcBase);
-        iamUrl.searchParams.set("x-blocks-key", iamXBlocksKey);
-        iamUrl.searchParams.set("clientId", oidcClientId);
-        iamUrl.searchParams.set("redirectUri", redirectUri);
-        if (flow) iamUrl.searchParams.set("flow", flow);
-        try {
-          const upstream = await fetch(iamUrl.toString(), { method: "GET", headers: { accept: "application/json", "x-blocks-key": iamXBlocksKey }, signal: AbortSignal.timeout(12_000) });
-          if (!upstream.ok) return send(res, upstream.status >= 500 ? 502 : upstream.status, { ok: false, error: { code: "iam_refused" } });
-          const body = await upstream.json().catch(() => null) as { redirect_uri?: unknown } | null;
-          const target = text(body?.redirect_uri);
-          let state = "";
-          try { const t = new URL(target); if (t.origin === new URL(oidcBase).origin) state = t.searchParams.get("state") ?? ""; } catch { state = ""; }
-          if (!state) return send(res, 502, { ok: false, error: { code: "iam_unavailable" } });
-          const nonce = randomBytes(32).toString("hex");
-          for (const [k, v] of pendingLogins) if (Date.now() - v.at > PENDING_MS) pendingLogins.delete(k);
-          if (pendingLogins.size > 5000) pendingLogins.delete(pendingLogins.keys().next().value!);
-          pendingLogins.set(state, { nonceHash: sha(nonce), at: Date.now() });
-          appendCookie(res, `${LOGIN_COOKIE}=${nonce}; Path=/api/idp; HttpOnly; Secure; SameSite=Lax; Max-Age=${PENDING_MS / 1000}`);
-          return send(res, 200, { redirect_uri: target });
-        } catch { return send(res, 503, { ok: false, error: { code: "iam_unavailable" } }); }
+        const started = await iamInitiate(res, redirectUri, flow);
+        if (!started.ok) return send(res, started.status, { ok: false, error: { code: started.code } });
+        return send(res, 200, { redirect_uri: started.target });
       }
       if (url.pathname === "/api/idp/callback") {
         const code = url.searchParams.get("code") || "";
@@ -882,6 +966,8 @@ export function createBlocksHost(o: {
         try {
           const tokens = await oidc.exchange(code, state);
           const claims = await oidc.verify(tokens.accessToken);
+          // An engine-grant sign-in: its fresh lineage goes to the impersonation (which consumes it), never to a session.
+          if (pending.grant) return await finishGrantSignIn(res, pending.grant, tokens, claims);
           // The id token (verified the same way) carries the profile when the access token does not.
           if (!claims.email && tokens.idToken) {
             const id = await oidc.verify(tokens.idToken).catch(() => null);
@@ -940,7 +1026,7 @@ export function createBlocksHost(o: {
     })().catch(() => send(res, 503, { ok: false, error: { code: "unavailable" } }));
   };
   return {
-    auth, bearerAuth, iamOidc, fn, dataAndBridge, githubRoutes, logicProxy, blocksProjectList, blocksProjectCreate, blocksProjectLink, blocksProjectAddAsset, readAsCaller, readings, callProjectOp, publicPlans, publicI18n,
+    auth, bearerAuth, iamOidc, fn, dataAndBridge, githubRoutes, logicProxy, blocksProjectList, blocksProjectCreate, blocksProjectLink, blocksProjectEngineGrant, blocksProjectAddAsset, readAsCaller, readings, callProjectOp, publicPlans, publicI18n,
     /** Starts the background work (the project purge worker); a host made only to answer requests never starts it. */
     startBackground() { purge?.start(); },
     stopBackground() { purge?.stop(); },

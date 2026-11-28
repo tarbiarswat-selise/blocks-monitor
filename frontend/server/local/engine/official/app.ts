@@ -28,6 +28,12 @@ import { productStore } from "./home.ts";
 import { laneFailure, runLane } from "./madp.ts";
 import { legacyProduct, onboardLegacy } from "./legacy.ts";
 import { sharedDataSync } from "./sharedDataSync.ts";
+import { blocksOsEnv } from "../../../blocks/blocksOs/runtime.ts";
+import { productTenantOf } from "../../../blocks/blocksOs/productTenant.ts";
+import { runCommand } from "./attach.ts";
+import { madpPython } from "./home.ts";
+import { syncSchemaFolderOverHttp } from "./blocksOsData.ts";
+import { SCAFFOLD_DRIVER, deployOnBlocksOs, ensureGithubRepo, githubConnected, GITHUB_LINE, pointAppAtBlocksOs, projectClient, usesBlocksOs, type BlocksOsDeployDeps } from "./blocksOsRelease.ts";
 
 /** The one-repo layout when the installed official engine offers it (new_app.py `--layout`), else its default: the
  *  Factory and the official engine can be updated in either order without breaking a new product's set-up. */
@@ -77,6 +83,9 @@ export interface State {
   legacy?: boolean;
   /** The official engine's first deploy of a former product's dev commit (firstDeploy.ts). */
   firstDeploy?: { commit: string; at: string };
+  /** The product is set up on the user's own Blocks OS project (blocksOsRelease.ts): its app scaffolded without the
+   *  Blocks CLI and pointed at that project. */
+  blocksOs?: boolean;
 }
 
 /** The registry name of a product: its name in lower case, plus the start of its id so two products never meet. */
@@ -299,11 +308,14 @@ export async function ensureApp(run: JobRun, step: (pct: number, line: string) =
   const dir = appDir(run);
   fs.mkdirSync(dir, { recursive: true });
   const state = readState(dir);
+  // a project on the user's own Blocks OS project (MF_BLOCKS_OS=true and Project.BlocksOsProjectRef): no Blocks CLI,
+  // no shared or product login store; everything else below is the legacy path, unchanged
+  if (usesBlocksOs(run.p.project)) return ensureBlocksOsApp(run, dir, state, step);
   if (state.existing === true) return existingWithSession(run, dir, state, step);
 
   const name = state.name || appName(run.p.name, run.projectId);
   const tenant = blocksProjectId(run.p.project);
-  const domain = text(run.p.project.BlocksProjectDomain).replace(/\/+$/, "");
+  const domain = productTenantOf(run.p.project, blocksOsEnv()).domain;
   if (!/^https:\/\//.test(domain)) throw new JobFailure("The product's Blocks project has no address yet.", "blocks.project_not_ready");
   // a former template builder's product (legacy.ts): an existing one-repo product, never new-app; then the same
   // stores and Blocks sign-in as every existing product, so its first lane runs in its own session
@@ -393,5 +405,76 @@ export async function ensureApp(run: JobRun, step: (pct: number, line: string) =
     writeState(dir, { ...now, setup: { ...now.setup, [x.key]: true }, ...(url ? { url } : {}) });
     if (url) app.url = url;
   }
+  return app;
+}
+
+/** The product on the user's own Blocks OS project. A new one: the official new-app plan's local steps (SCAFFOLD_DRIVER:
+ *  template, tokens with the Blocks OS tenant, git, npm, registry), the app's Blocks hosts pointed at the platform, its
+ *  repository under the user's GitHub, then the first deploy through Blocks Release. An attached one: its registry and
+ *  clone as they are, deployed once through Blocks Release. Data tables and texts follow after the deploy
+ *  (afterDeploy.ts), as for every product. */
+export async function ensureBlocksOsApp(run: JobRun, dir: string, state: State, step: (pct: number, line: string) => Promise<void>, deps: BlocksOsDeployDeps & { engineHome?: string } = {}): Promise<OfficialApp> {
+  const tenant = productTenantOf(run.p.project, blocksOsEnv());
+  if (!tenant.tenantId) throw new JobFailure("The product is not linked to your Blocks project yet. Link it on the project page, then start the build again.", "blocks_os.not_linked");
+  if (state.existing === true) {
+    const app = { ...existingApp(dir, state), tenant: tenant.tenantId };
+    if (!readState(dir).blocksOs) {
+      await deployOnBlocksOs(run, app, step, deps);
+      writeState(dir, { ...readState(dir), blocksOs: true, ...(app.url ? { url: app.url } : {}) });
+    }
+    return app;
+  }
+  const name = state.name || appName(run.p.name, run.projectId);
+  const registry = path.join(dir, `${name}.yml`);
+  const exec = deps.exec ?? runCommand;
+  const client = deps.client ?? (await projectClient(run));
+  const deployDeps = { ...deps, client };
+  if (!fs.existsSync(registry)) {
+    await step(4, "Checking that GitHub is connected to your Blocks project.");
+    if (!(await githubConnected(client))) throw new JobFailure(GITHUB_LINE, "blocks_os.github");
+    const p = run.p.project;
+    const gh = await ensureGithubRepo(client, { name, owner: text(p.RepoOwner).trim(), repoName: text(p.RepoName).trim(), description: `${run.p.name} (made with MADP Factory)` });
+    const [owner = "", repoName = name] = gh.fullName.split("/");
+    await step(6, "Setting up the product with the official MADP engine: the app, its repository and its registry.");
+    const engineHome = deps.engineHome || officialHome();
+    const oidc = state.oidcClientId || text(p.BlocksOsOidcClientId).trim();
+    const r = await exec(madpPython(), [
+      "-B", "-c", SCAFFOLD_DRIVER,
+      name, ...layoutArgs(engineHome),
+      "--github-org", owner,
+      "--dir", dir,
+      "--projects-dir", dir,
+      "--tenant-id", tenant.tenantId,
+      ...(tenant.domain ? ["--app-domain", tenant.domain] : []),
+      ...(oidc ? ["--oidc-client-id", oidc] : []),
+      "--title", run.p.name.slice(0, 80),
+      "--author-name", GIT_AUTHOR.name,
+      "--author-email", GIT_AUTHOR.email,
+      "--yes",
+    ], { cwd: engineHome, timeoutMs: 30 * 60_000, env: { MADP_PROJECT_DIR: dir, MADP_FRAMEWORK_HOME: engineHome, PYTHONUNBUFFERED: "1" } });
+    run.check();
+    if (r.code !== 0 || !/MADP_SCAFFOLD ok/.test(r.stdout) || !fs.existsSync(registry)) {
+      run.log(`blocks os set-up ${name}: the scaffold stopped (exit ${r.code})`);
+      throw new JobFailure("Setting up the product did not go through. Start it again; if it fails again, ask the engine team to look into it.", "blocks_os.scaffold");
+    }
+    // the repository the user's GitHub gave it (an existing one may carry another name than the registry's)
+    if (repoName !== name) fs.writeFileSync(registry, fs.readFileSync(registry, "utf8").replace(`repo: ${owner}/${name}\n`, `repo: ${gh.fullName}\n`));
+    const { repos } = readRegistry(registry);
+    await pointAppAtBlocksOs(exec, repos[0]!.path, (l) => run.log(l));
+    writeState(dir, { ...readState(dir), name, org: owner, blocksOs: true, ...(oidc ? { oidcClientId: oidc } : {}) });
+  }
+  const { repos } = readRegistry(registry);
+  const now = readState(dir);
+  const app: OfficialApp = { name, dir, registry, org: text(now.org), tenant: tenant.tenantId, repos: reposOf(repos), url: (text(now.url) || tenant.domain).replace(/\/+$/, "") };
+  if (repos.every((x) => now.setup?.[x.key])) return app;
+  if (!now.data) {
+    // the template's data set-up over the Data service's HTTP API (never the CLI's data:sync): every table locked to
+    // the API's service role before the first deploy
+    await step(8, "Setting up the product's data: every table locked to the API's service identity.");
+    await syncSchemaFolderOverHttp(client, repos[0]!.path, { log: (l) => run.log(`blocks os data ${name}: ${l}`), check: () => run.check(), env: blocksOsEnv() });
+    writeState(dir, { ...readState(dir), data: true });
+  }
+  await deployOnBlocksOs(run, app, step, deployDeps);
+  writeState(dir, { ...readState(dir), setup: Object.fromEntries(repos.map((x) => [x.key, true])), ...(app.url ? { url: app.url } : {}) });
   return app;
 }

@@ -93,6 +93,9 @@ export interface LaneOptions {
   blocksConfigDir?: string;
   /** Explicit project identity for a lane that can use the Factory's shared Blocks CLI. */
   blocksTenant?: string;
+  /** Extra environment for the lane (a Blocks OS project: the user's GitHub token for the lane's own pushes,
+   *  blocksOsRelease.ts blocksOsLaneEnv). Never logged. */
+  env?: Record<string, string>;
 }
 
 /** Runs one official lane for the job: `python -m MADP.orchestrator.cli.project <args>` from the official engine's
@@ -133,6 +136,7 @@ export async function runLane(run: JobRun, args: string[], o: LaneOptions): Prom
     NO_COLOR: "1",
     ...(o.blocksConfigDir ? { BLOCKS_CONFIG_DIR: o.blocksConfigDir } : {}),
     ...brokerEnv,
+    ...(o.env ?? {}),
   };
   // the AI account pool (accountPool.ts): the lane runs on the account with the most headroom; without a pool exactly
   // as before (the host's single login)

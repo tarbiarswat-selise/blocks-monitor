@@ -9,6 +9,7 @@ import { changeBlock } from "../build/prompt.ts";
 import { JobFailure, type JobRun } from "../run.ts";
 import type { OfficialApp } from "./app.ts";
 import { ensureBlocksSession, storeOf, tenantOf } from "./blocksLogin.ts";
+import { blocksOsLaneEnv, deployOnBlocksOs, projectClient, usesBlocksOs } from "./blocksOsRelease.ts";
 import { handoffBlock, placeHandoff, removeHandoff, type Handoff } from "./handoff.ts";
 import { parseRegistry } from "./hostRegistry.ts";
 import { laneFailure, needsAttention, officialHome, runLane, type LaneResult, type LaneStep } from "./madp.ts";
@@ -587,7 +588,11 @@ export async function runOfficialWork(run: JobRun, app: OfficialApp, ask: WorkAs
   // deploy and check again and again, so they run in the turn from the start)
   const stream = o.stream && can.mergeTurn && !ask.fix ? o.stream : undefined;
   const isolated = stream ? ["--isolate", "--merge-turn", stream.turnFile] : [];
-  const commit = [...laneArgs(ask, { ...o, recordFile, liveChecks: can.liveCheck, checksFile, fixRound: can.fixRound, changeCommit: can.changeCommit }), ...isolated];
+  // a product on its own Blocks OS project: the lane commits and pushes with the user's GitHub token (no Blocks CLI);
+  // the Factory deploys it through Blocks Release right after (blocksOsRelease.ts)
+  const onBlocksOs = usesBlocksOs(run.p?.project ?? {});
+  const laneEnv = onBlocksOs ? await blocksOsLaneEnv(await projectClient(run)) : undefined;
+  const commit = [...laneArgs(ask, { ...o, recordFile, liveChecks: can.liveCheck, checksFile, fixRound: can.fixRound, changeCommit: can.changeCommit }), ...isolated, ...(onBlocksOs ? ["--no-deploy"] : [])];
   // the lane asks for its turn with its step line; the steps are handed on in order, so nothing after it runs before
   const onStep = stream
     ? async (s: LaneStep) => {
@@ -609,7 +614,7 @@ export async function runOfficialWork(run: JobRun, app: OfficialApp, ask: WorkAs
   const steps = laneSteps(ask.fix ? Math.min(6, failedCount + 1) : open, o.maxSteps);
   const feature = (handed = "") =>
     runLane(run, ["feature", "--description-file", file, "--project", app.registry, "--env", "dev", "--max-steps", String(steps), ...commit, ...(handed ? ["--diagnosis", handed] : [])], {
-      projectDir: app.dir, label: "feature", timeoutMs: laneTimeoutMs("feature", deep), onStep, blocksConfigDir, blocksTenant: app.tenant,
+      projectDir: app.dir, label: "feature", timeoutMs: laneTimeoutMs("feature", deep), onStep, blocksConfigDir, blocksTenant: app.tenant, ...(laneEnv ? { env: laneEnv } : {}),
     });
   const reportDirs = ["quick", "feature"].map((k) => path.join(app.dir, "reports", k));
   // the approved design and the attached files go into every repo the lane may work in (git-ignored, never committed)
@@ -619,7 +624,7 @@ export async function runOfficialWork(run: JobRun, app: OfficialApp, ask: WorkAs
   try {
     fs.writeFileSync(file, describeWork({ ...ask, handoff }));
     if (lane === "quick") {
-      r = await runLane(run, ["quick", "--task-file", file, "--project", app.registry, "--env", "dev", ...commit], { projectDir: app.dir, label: "quick", timeoutMs: laneTimeoutMs("quick", deep), onStep, blocksConfigDir, blocksTenant: app.tenant });
+      r = await runLane(run, ["quick", "--task-file", file, "--project", app.registry, "--env", "dev", ...commit], { projectDir: app.dir, label: "quick", timeoutMs: laneTimeoutMs("quick", deep), onStep, blocksConfigDir, blocksTenant: app.tenant, ...(laneEnv ? { env: laneEnv } : {}) });
       // a task the quick lane cannot place in one repo (exit 2: "ambiguous, give --target", or a fix round whose
       // diagnosis puts causes in another repo) is a feature; the quick lane's diagnosis goes with it (no second one
       // unless the code moved)
@@ -651,6 +656,8 @@ export async function runOfficialWork(run: JobRun, app: OfficialApp, ask: WorkAs
     if (why) throw new MergeConflict(`${ask.label} could not be merged cleanly onto the latest development branch (${why === "regate_failed" ? "its checks failed on top of the changes that landed meanwhile" : "it conflicts with changes that landed meanwhile"}). Nothing was deployed.`.slice(0, 300), why);
   }
   if (r.code !== 0) throw laneFailure(ask.label, r, { fix: !!ask.fix });
+  // pushed to dev: the deploy on the user's Blocks OS project and its smoke check, then the dev address
+  if (onBlocksOs) await deployOnBlocksOs(run, app, (p, l) => run.step(p, l));
   return done;
 }
 
@@ -678,6 +685,9 @@ export async function promote(run: JobRun, app: OfficialApp, env: "stage" | "pro
     throw new JobFailure(`${env === "stage" ? "Stage" : "Production"} is not set up for this product yet: its Blocks ${env} project and branch "${name}" must be added to the product's MADP registry first.`, "release.env_missing");
   }
   const data = parseRegistry(yml);
+  // the user's own Blocks OS project has its dev environment only; stage and production are never promoted through the
+  // Blocks CLI for it
+  if (usesBlocksOs(run.p?.project ?? {})) throw new JobFailure(`${env === "stage" ? "Stage" : "Production"} is not available yet for apps on your own Blocks project; the app stays on dev.`, "blocks_os.env_missing");
   await ensureBlocksSession(run, { product: run.p.name, name: app.name, env: name, data }, { step, pct: 30 });
   const r = await runLane(run, ["promote", "--project", app.registry, "--env", name, "--yes", "--json"], { projectDir: app.dir, label: "promote", timeoutMs: 60 * 60_000, blocksConfigDir: storeOf(data, app.name, name), blocksTenant: tenantOf(data, name) });
   if (r.code !== 0) throw laneFailure(`Releasing to ${env}`, r);

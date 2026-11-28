@@ -5,6 +5,7 @@ import type { Row } from "../../../../functions/_lib/gateway";
 import { num, str, strs, type ProjectView } from "../context.ts";
 import { parseProductPrototype } from "../../../../src/domain/factoryDesign";
 import { briefFactsOf } from "../../../../src/domain/projectBrief";
+import { productTenantOf } from "../../../blocks/blocksOs/productTenant.ts";
 
 export interface BuildTicket {
   id: string;
@@ -50,8 +51,11 @@ export function productBrief(p: ProjectView): string {
   const pr = p.project;
   const out: string[] = [];
   out.push(`# Product: ${p.name}`);
-  if (str(pr.BlocksProjectRef)) {
-    out.push(`## Blocks OS project identity\nActual product project ID (SDK projectKey and CLI --project): ${str(pr.BlocksProjectRef)}.\nFactory record ID (internal references only, never a Blocks tenant): ${p.id}.\nUse the root blocks-project.json identity for the generated app. Never use the Factory tenant, a cached CLI selection, a made-up ID, or the Factory record ID for product schemas, services or deployment. Use the Blocks SDK for app calls and the Blocks CLI for admin work; explicit --account and --project are required. Cloud mutations require dry-run and approval.`);
+  const product = productTenantOf(pr);
+  if (product.tenantId && product.mode === "blocksOs") {
+    out.push(`## Blocks OS project identity\nActual product project ID (SDK projectKey): ${product.tenantId}.\nFactory record ID (internal references only, never a Blocks tenant): ${p.id}.\nUse the root blocks-project.json identity for the generated app. Never use the Factory tenant, a made-up ID, or the Factory record ID for product schemas, services or deployment. Use the Blocks SDK for app calls. Do not run the Blocks CLI: data tables (blocks/data/schemas) and deployment reach this project through the engine after the build.`);
+  } else if (product.tenantId) {
+    out.push(`## Blocks OS project identity\nActual product project ID (SDK projectKey and CLI --project): ${product.tenantId}.\nFactory record ID (internal references only, never a Blocks tenant): ${p.id}.\nUse the root blocks-project.json identity for the generated app. Never use the Factory tenant, a cached CLI selection, a made-up ID, or the Factory record ID for product schemas, services or deployment. Use the Blocks SDK for app calls and the Blocks CLI for admin work; explicit --account and --project are required. Cloud mutations require dry-run and approval.`);
   }
   const about = briefFactsOf(p);
   const facts = [

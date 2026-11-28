@@ -1,7 +1,8 @@
 import type { ProvisionedTenant } from "./provisioningCli.ts";
 import { syncProjectRegistry } from "../api/registryWriter.ts";
+import { isBlocksOsProject } from "./blocksOs/productTenant.ts";
 
-export const PROVISIONING_FIELDS = ["ItemId", "Name", "Status", "WorkspaceId", "CreatedByUserId", "BlocksProjectRef", "BlocksProjectDomain", "BlocksProvisioningStatus", "BlocksProvisioningName", "BlocksProvisioningAt", "BlocksProvisioningError", "RepoMode"];
+export const PROVISIONING_FIELDS = ["ItemId", "Name", "Status", "WorkspaceId", "CreatedByUserId", "BlocksProjectRef", "BlocksProjectDomain", "BlocksProvisioningStatus", "BlocksProvisioningName", "BlocksProvisioningAt", "BlocksProvisioningError", "RepoMode", "BlocksOsProjectRef"];
 export type ProvisioningRow = Record<string, unknown>;
 export interface ProvisioningStore {
   list(): Promise<ProvisioningRow[]>;
@@ -28,7 +29,7 @@ export function provisioningName(row: ProvisioningRow): string {
 export const isExistingProduct = (row: ProvisioningRow): boolean => row.RepoMode === "existing";
 
 /** One serialized worker per host; Gateway CAS arbitrates across hosts/restarts. */
-export function createProvisioner(store: ProvisioningStore, cli: Cli, now = Date.now) {
+export function createProvisioner(store: ProvisioningStore, cli: Cli, now = Date.now, env: Record<string, string | undefined> = process.env) {
   let queue = Promise.resolve();
   let stopped = false;
   async function saveReady(row: ProvisioningRow, tenant: ProvisionedTenant) {
@@ -49,6 +50,9 @@ export function createProvisioner(store: ProvisioningStore, cli: Cli, now = Date
     // An existing product already has its Blocks tenant: it is never given a new one. It stays as it is until an
     // operator links it (frontend/scripts/attach-existing-product.mjs).
     if (isExistingProduct(row)) return;
+    // A project on the person's own Blocks OS project (productTenant.ts) is never given a Blocks project by the CLI
+    // account: it is ready once linked with an active grant.
+    if (isBlocksOsProject(row, env)) return;
     const status = row.BlocksProvisioningStatus;
     if (status === "creating" || status === "needs-reconciliation") {
       // Do not reconcile a live creation running on another host. Never issue

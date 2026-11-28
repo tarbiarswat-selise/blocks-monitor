@@ -40,6 +40,10 @@ import { cliOf, deployOrder, parseRegistry, registryRepos, type RegistryRepo } f
 import { commitsIn } from "./uilm.ts";
 import { sharedDataSync } from "./sharedDataSync.ts";
 import { EXPOSED_LINE } from "../../../../src/domain/afterDeploy";
+import { BlocksOsGrantExpired } from "../../../blocks/blocksOs/client.ts";
+import { isBlocksOsProject } from "../../../blocks/blocksOs/productTenant.ts";
+import { blocksOsClientFor, blocksOsEnv } from "../../../blocks/blocksOs/runtime.ts";
+import { serviceRoleIn, syncTablesOverHttp } from "./blocksOsData.ts";
 
 type Row = Record<string, unknown>;
 const rec = (v: unknown): Row => (v && typeof v === "object" && !Array.isArray(v) ? (v as Row) : {});
@@ -56,6 +60,8 @@ export const updatedLine = (tables: number, fields: number): string => `Data tab
 export const REFUSED_LINE = "The new build changes existing data fields; an engineer must apply this by hand.";
 
 export const NO_SCRIPT_LINE = "The new build changes its data tables, but the API has no data script the engine can preview and run; an engineer must apply them by hand.";
+
+export const GRANT_LINE = "The new build is deployed, but its data tables did not reach Blocks: sign in again so the team can keep building.";
 
 export const FAILED_LINE = "The new build is deployed, but its data tables did not reach Blocks yet, so new screens may not save. The next build tries again; if that fails too, ask the engine team.";
 
@@ -714,6 +720,38 @@ async function syncRepo(run: JobRun, app: OfficialApp, data: Row, r: RegistryRep
     const sources = new Map<string, string | null>();
     for (const f of new Set([DEFAULT_SCRIPT, ...scriptFileOf(pkg)])) sources.set(f, await fileAt(r.path, head, f));
     const found = syncScriptOf(pkg, (f) => sources.get(f) ?? null);
+
+    // 3-5 on the person's own Blocks OS project: the Data service's HTTP API with the project's grant, never the CLI
+    // (blocksOsData.ts does what the template's script does, the same order, fail closed)
+    if (isBlocksOsProject(run.p?.project, blocksOsEnv())) {
+      const client = await blocksOsClientFor(run.projectId);
+      if (!client) return failed("this engine host does not run the Blocks OS path (MF_BLOCKS_OS is not on)");
+      const role = serviceRoleIn(found.kind === "script" ? sources.get(found.script.file) : sources.get(DEFAULT_SCRIPT)) || text(process.env.MF_BLOCKS_OS_SERVICE_ROLE);
+      if (!role) {
+        run.log(`${label}: the API's service role is not known (no SERVICE_ROLE in its data sync script, no MF_BLOCKS_OS_SERVICE_ROLE); nothing applied, an engineer applies it by hand`);
+        return { ...none, status: "refused", line: NO_SCRIPT_LINE, pending: keep("refused") };
+      }
+      const docs: Row[] = [];
+      for (const f of now) {
+        try {
+          docs.push(rec(JSON.parse(((await tryGit(r.path, ["cat-file", "blob", f.oid])) ?? "").replace(/^\uFEFF/, ""))));
+        } catch {
+          return failed(`schema file ${f.name} at ${head.slice(0, 9)} cannot be read`);
+        }
+      }
+      applying = true;
+      const res = await syncTablesOverHttp(client, docs, role, { log: (line) => run.log(`${label}: ${line}`), newTables: plan.newTables, check: () => run.check() });
+      applying = false;
+      const applied = { tables: res.failure ? 0 : plan.newTables.length, fields: res.failure ? 0 : plan.addedFields.length };
+      if (res.open.length) {
+        run.log(`SECURITY: ${label}: new data table(s) ${res.open.join(", ")} may be readable by anyone on the Blocks OS project: their access rules are not confirmed (${res.failure || "the apply went through, the rules are missing"}; deployed commit ${head.slice(0, 9)}). The next build applies them again.`);
+        return { key: r.key, status: "exposed", line: EXPOSED_LINE, ...applied, pending: keep("failed"), checked: [...res.locked, ...res.open], exposed: res.open, head, ...(res.failure ? { stopped: true } : {}) };
+      }
+      if (res.failure) return { ...failed(`the apply stopped (${res.failure})`), checked: res.locked, head };
+      const changed = new Set(plan.addedFields.map((f) => f.table)).size;
+      run.log(`${label}: applied on the Blocks OS project at ${head.slice(0, 9)}: ${plan.newTables.length} new table(s)${plan.newTables.length ? ` (${plan.newTables.slice(0, 8).join(", ")})` : ""}, ${plan.addedFields.length} new field(s) on ${changed} table(s)`);
+      return { key: r.key, status: "updated", line: updatedLine(plan.newTables.length, plan.addedFields.length), tables: plan.newTables.length, fields: plan.addedFields.length, checked: res.locked, head };
+    }
     if (found.kind !== "script") {
       run.log(`${label}: ${found.kind === "none" ? "the repo has no data:sync script or scripts/data-sync.mjs" : `${found.file} has no dry run the engine knows (--dry-run or --yes)`}; nothing applied, an engineer applies it by hand`);
       return { ...none, status: "refused", line: NO_SCRIPT_LINE, pending: keep("refused") };
@@ -776,6 +814,10 @@ async function syncRepo(run: JobRun, app: OfficialApp, data: Row, r: RegistryRep
     run.log(`${label}: applied at ${head.slice(0, 9)}: ${plan.newTables.length} new table(s)${plan.newTables.length ? ` (${plan.newTables.slice(0, 8).join(", ")})` : ""}, ${plan.addedFields.length} new field(s) on ${changed} table(s)`);
     return { key: r.key, status: "updated", line: updatedLine(plan.newTables.length, plan.addedFields.length), tables: plan.newTables.length, fields: plan.addedFields.length, checked: check.checked, head };
   } catch (e) {
+    if (e instanceof BlocksOsGrantExpired && !applying) {
+      run.log(`${label}: the Blocks OS sign-in has expired; nothing applied, the next build tries again`);
+      return { ...none, status: "failed", line: GRANT_LINE, pending: keep("failed") };
+    }
     const why = String((e as { code?: unknown }).code ?? (e as Error).name ?? "error");
     // stopped during the apply or its check: the new tables may be open and nothing confirmed them (fails closed)
     const unsure = applying && newTables.length > 0;

@@ -13,6 +13,8 @@ import type { FactoryData } from "./attach.ts";
 const PROJECT_FIELDS = [
   "ItemId", "Name", "Status", "WorkspaceId", "ReaderIds", "CreatedByUserId", "Stage", "Rev", "RepoMode",
   "BlocksProjectRef", "BlocksProjectDomain", "BlocksProvisioningStatus", "BlocksProvisioningName", "BlocksProvisioningAt", "BlocksProvisioningError",
+  // the link to the person's own Blocks OS project (productTenant.ts); never the grant ciphertext
+  "BlocksOsProjectRef", "BlocksOsProjectDomain", "BlocksOsGrantStatus",
 ] as const;
 const RELEASE_FIELDS = ["ItemId", "Environment", "Version", "Url", "Status"] as const;
 

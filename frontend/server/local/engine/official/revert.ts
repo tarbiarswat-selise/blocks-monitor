@@ -25,6 +25,7 @@ import { promisify } from "node:util";
 import { JobFailure, type JobRun } from "../run.ts";
 import type { OfficialApp } from "./app.ts";
 import { storeOf } from "./blocksLogin.ts";
+import { blocksOsLaneEnv, deployOnBlocksOs, projectClient, usesBlocksOs } from "./blocksOsRelease.ts";
 import { changeRecordOf, commitOf, commitsOf, engineLaneOptions, LaneAttention, type WorkAsk, type WorkResult } from "./build.ts";
 import { deployOrder, parseRegistry, registryRepos } from "./hostRegistry.ts";
 import { laneFailure, needsAttention, runLane, type LaneOptions, type LaneResult, type LaneStep } from "./madp.ts";
@@ -146,6 +147,10 @@ export async function runRevert(
   const commit = commitOf({ ...ask, revert: true });
   const registry = parseRegistry(fs.readFileSync(app.registry, "utf8"));
   const blocksConfigDir = storeOf(registry, app.name, "dev");
+  // on the user's own Blocks OS project: the lane pushes with the user's GitHub token and never deploys through the
+  // CLI; the Factory deploys through Blocks Release after the last repo (blocksOsRelease.ts)
+  const onBlocksOs = usesBlocksOs(run.p?.project ?? {});
+  const laneEnv = onBlocksOs ? await blocksOsLaneEnv(await projectClient(run)) : undefined;
   const work = path.join(app.dir, "work");
   fs.mkdirSync(work, { recursive: true });
   // the change's record: kept out of the revert, its round written by the lane (when the installed engine takes it)
@@ -170,8 +175,8 @@ export async function runRevert(
       r = await lane(run, [
         "quick", "--task-file", file, "--project", app.registry, "--env", "dev", "--target", repo.key, "--allow-dirty",
         ...files.flatMap((f) => ["--include", f]), "--title", commit.title, "--summary", commit.summary, ...(o.noAccept ? ["--no-accept"] : []),
-        ...(recordFile ? ["--change-record", recordFile] : []),
-      ], { projectDir: app.dir, label: "quick", timeoutMs: 40 * 60_000, onStep: o.onStep, blocksConfigDir, blocksTenant: app.tenant });
+        ...(recordFile ? ["--change-record", recordFile] : []), ...(onBlocksOs ? ["--no-deploy"] : []),
+      ], { projectDir: app.dir, label: "quick", timeoutMs: 40 * 60_000, onStep: o.onStep, blocksConfigDir, blocksTenant: app.tenant, ...(laneEnv ? { env: laneEnv } : {}) });
     } catch (e) {
       if ((await tryGit(repo.path, ["rev-parse", "HEAD"]))?.trim() === head) await undoRevert(repo);
       throw e;
@@ -191,5 +196,6 @@ export async function runRevert(
     }
     done.push(repo.key);
   }
+  if (onBlocksOs && done.length) await deployOnBlocksOs(run, app, (p, l) => run.step(p, l));
   return { lane: "quick", commits, seconds: Math.round((Date.now() - started) / 1000), steps };
 }

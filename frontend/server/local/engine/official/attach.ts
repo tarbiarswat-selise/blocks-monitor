@@ -12,6 +12,7 @@
 // Every step can run again: a clone of the same repo is kept, factory.json of the same product is rewritten, a project
 // already linked to the same tenant and a dev Release already there are left as they are.
 // No secrets are read or printed: the CLI login, GitHub login and Factory service identity stay where they are.
+import { productTenantOf } from "../../../blocks/blocksOs/productTenant.ts";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -131,12 +132,15 @@ export function factoryRows(o: {
     return out;
   }
   if (text(p.RepoMode) !== "existing") out.notes.push(`The Factory project is not marked as an existing product (RepoMode "${text(p.RepoMode) || "new"}").`);
-  const ref = text(p.BlocksProjectRef);
+  // the project's Blocks project as the engine reads it (productTenant.ts): a Blocks OS project is linked already and
+  // never gets the legacy link fields
+  const product = productTenantOf(p);
+  const ref = product.mode === "blocksOs" ? text(p.BlocksOsProjectRef) : text(p.BlocksProjectRef);
   if (!ref) {
     out.link = { BlocksProjectRef: o.devTenant, BlocksProjectDomain: o.webUrl, BlocksProvisioningStatus: "ready", BlocksProvisioningError: "" };
   } else if (ref !== o.devTenant) {
     out.problems.push("The Factory project is already linked to another Blocks project; it is never re-linked.");
-  } else if (text(p.BlocksProjectDomain) !== o.webUrl) {
+  } else if (product.domain !== o.webUrl) {
     out.notes.push("The Factory project is linked to this Blocks project already; its recorded address stays as it is.");
   }
   out.code = codeRows(p, o.repos ?? [], o.webUrl);
@@ -434,7 +438,7 @@ export async function attachExisting(o: AttachOptions, deps: { exec?: Exec; data
     if (rows.link) {
       const project = await data.project(o.projectId);
       if (!project) throw new Error(`The Factory has no project ${o.projectId}.`);
-      const ref = text(project.BlocksProjectRef);
+      const ref = productTenantOf(project).mode === "blocksOs" ? text(project.BlocksOsProjectRef) : text(project.BlocksProjectRef);
       if (ref && ref !== o.devTenant) throw new Error("The Factory project was linked to another Blocks project meanwhile; it is never re-linked.");
       if (!ref) {
         if (!(await data.link(project, rows.link))) throw new Error("The Factory project changed while it was being linked; run the command again.");

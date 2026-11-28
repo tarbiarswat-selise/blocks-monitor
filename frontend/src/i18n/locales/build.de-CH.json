@@ -499,6 +499,12 @@
       "changeFollow": "den Build verfolgen und jede Änderung in der Entwicklung testen",
       "feedback": "Vorschau testen und Feedback geben; das Projektteam akzeptiert den Meilenstein",
       "follow": "den Build verfolgen und die Vorschau testen"
+    },
+    "engineGrant": {
+      "signIn": "Melden Sie sich erneut an, damit das Team weiterbauen kann.",
+      "signInButton": "Anmelden",
+      "notRegistered": "Ihr Blocks-Projekt lässt das Entwicklungsteam noch nicht zu. Bitten Sie das Blocks-Team, die Factory dafür freizugeben.",
+      "unavailable": "Ihr Blocks-Projekt ist gerade nicht erreichbar. Bitte versuchen Sie es gleich noch einmal."
     }
   },
   "panels": {

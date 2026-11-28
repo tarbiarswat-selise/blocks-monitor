@@ -31,6 +31,18 @@ export async function redirectToIamLogin(flow?: "signup", returnTo?: string | nu
   window.location.assign(target);
 }
 
+/** Goes to an IAM sign-in address the server already prepared (the engine grant's sign-in), coming back to `returnTo`. */
+export function goToIamSignIn(target: string, returnTo: string): void {
+  if (!/^https:\/\//.test(target)) return;
+  try {
+    sessionStorage.setItem(IAM_ATTEMPT_KEY, JSON.stringify({ returnTo: oidcReturnTo(returnTo), at: Date.now() }));
+  } catch {
+    /* the callback then refuses the attempt and asks to sign in again */
+  }
+  completion = null;
+  window.location.assign(target);
+}
+
 let completion: Promise<string> | null = null;
 
 /** Finishes the IAM callback once (shared by Strict Mode mounts): the server sets the session cookie.

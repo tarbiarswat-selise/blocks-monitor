@@ -15,6 +15,7 @@ import { engineCli, runCommand, type Exec } from "./attach.ts";
 import { GIT_AUTHOR, NAME_RE, shownRepo } from "./hostRegistry.ts";
 import { officialHome } from "./home.ts";
 import { onboardRegistry, writeReport, writeValidatedRegistry } from "./onboarding.ts";
+import { productTenantOf } from "../../../blocks/blocksOs/productTenant.ts";
 
 type Row = Record<string, unknown>;
 const rec = (v: unknown): Row => (v && typeof v === "object" && !Array.isArray(v) ? (v as Row) : {});
@@ -96,7 +97,7 @@ export async function legacyProduct(run: JobRun, dir: string, state: Row, name: 
   const offline = fromClone ? "the engine host has the former builder's clone" : built ? "the Factory has its earlier previews or releases" : "";
   // a new product that stopped at the portal step has a registry but nothing built: never a former product
   if (halfMadeRegistry && !offline) return null;
-  if (!offline && p.BlocksProvisioningStatus !== "ready") return null;
+  if (!offline && !productTenantOf(p).ready) return null;
   const gitBase = gitBaseOf(deps);
   const heads = await remoteHeads(exec, `${gitBase}/${repo}.git`);
   // an empty repository with the former builder's clone: its work is pushed as dev at the onboarding (pushBuilderWork)
@@ -207,9 +208,10 @@ export async function onboardLegacy(run: JobRun, dir: string, name: string, lega
   const now = (deps.now ?? (() => new Date()))();
   if (!NAME_RE.test(name)) throw new JobFailure("The product's MADP name is not valid. Ask the engine team to correct it, then start it again.", "madp.registry");
   const p = run.p.project;
-  const tenant = text(p.BlocksProjectRef);
-  if (p.BlocksProvisioningStatus !== "ready" || !/^D[0-9a-f]{32}$/i.test(tenant)) throw new JobFailure("The product's Blocks project is not ready, so it cannot be set up on the MADP engine yet.", "blocks.project_not_ready");
-  const url = text(p.BlocksProjectDomain).replace(/\/+$/, "");
+  const product = productTenantOf(p);
+  const tenant = product.tenantId;
+  if (!product.ready) throw new JobFailure("The product's Blocks project is not ready, so it cannot be set up on the MADP engine yet.", "blocks.project_not_ready");
+  const url = product.domain;
   // the repository as people read it: never the GitHub account MADP Factory keeps the code in (shownRepo)
   const shown = shownRepo(legacy.repo, text(p.RepoOwner));
   await step(6, `Setting up the repository ${shown} on the official MADP engine: its code, its checks and its languages.`);

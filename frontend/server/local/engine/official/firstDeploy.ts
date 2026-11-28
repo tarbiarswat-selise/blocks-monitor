@@ -13,6 +13,7 @@ import { JobFailure, type JobRun } from "../run.ts";
 import { linkMessage, projectRepoOwner, readState, writeState, type OfficialApp } from "./app.ts";
 import { runCommand, type Exec } from "./attach.ts";
 import { releaseAccount, storeOf } from "./blocksLogin.ts";
+import { usesBlocksOs } from "./blocksOsRelease.ts";
 import { madpPython, officialHome } from "./home.ts";
 import { deployOrder, parseRegistry, registryRepos, shownRepo } from "./hostRegistry.ts";
 
@@ -86,6 +87,8 @@ export interface FirstDeployDeps {
 /** The first deployment of a former product's dev commit, once (factory.json `legacy: true` without `firstDeploy`).
  *  Answers true when it deployed now, false when there was nothing to do. Fails in plain words. */
 export async function ensureFirstDeploy(run: JobRun, app: OfficialApp, step: (pct: number, line: string) => Promise<void>, deps: FirstDeployDeps = {}): Promise<boolean> {
+  // a product on the user's own Blocks OS project deploys through Blocks Release (app.ts ensureBlocksOsApp), never the CLI
+  if (usesBlocksOs(run.p?.project ?? {})) return false;
   const state = readState(app.dir);
   if (state.legacy !== true || state.firstDeploy) return false;
   const exec = deps.exec ?? runCommand;

@@ -6,6 +6,7 @@
 import { writeFileSync, mkdirSync, existsSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { paths } from "./engineBridge.ts";
+import { productTenantOf } from "../blocks/blocksOs/productTenant.ts";
 
 export interface ProjectData {
   id: string;
@@ -82,7 +83,8 @@ repos:
 export function syncProjectRegistry(project: Record<string, unknown>, repoPath = ""): string | null {
   const name = typeof project.Name === "string" ? project.Name.trim() : "";
   if (!name) return null;
-  const tenant = typeof project.BlocksProjectRef === "string" && /^D[0-9a-f]{32}$/i.test(project.BlocksProjectRef) ? project.BlocksProjectRef : undefined;
+  // the product's Blocks project as the engine builds on it (productTenant.ts: the linked Blocks OS one or BlocksProjectRef)
+  const tenant = productTenantOf(project).tenantId || undefined;
   const owner = typeof project.RepoOwner === "string" ? project.RepoOwner.trim() : "";
   const repoName = typeof project.RepoName === "string" ? project.RepoName.trim() : "";
   const repoUrl = owner && repoName ? `https://github.com/${owner}/${repoName}` : "";

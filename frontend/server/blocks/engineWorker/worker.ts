@@ -57,6 +57,9 @@ import { createHeartbeat } from "./heartbeat.ts";
 import { createHostStatsReader } from "./hostStats.ts";
 import { createAiAccountSync } from "./aiAccountSync.ts";
 import { accountPool, commandProbe, createAccountPool, installAccountPool } from "../../local/engine/ai/accountPool.ts";
+import { installBlocksOs, startBlocksOsKeepAlive, uninstallBlocksOs } from "../blocksOs/runtime.ts";
+import { ensureBlocksOsProject } from "../blocksOs/client.ts";
+import { isBlocksOsProject } from "../blocksOs/productTenant.ts";
 
 export interface WorkerOptions {
   root: string;
@@ -134,6 +137,9 @@ export async function startWorker(o: WorkerOptions): Promise<Worker> {
   // before the single reads (which run in parallel anyway)
   // every row the engine writes passes the privacy guard (privacy.ts): no accounts, logins or design-tool links leave the host
   const raw = privateRaw(createRawGateway({ env, sdk: defaultSdk, tokens, batch: false }));
+  // only for the Blocks OS engine grants (Project.BlocksOsGrant*: ciphertext the privacy guard must not rewrite)
+  const grantRaw = createRawGateway({ env, sdk: defaultSdk, tokens, batch: false });
+  const blocksOs = !readOnly && installBlocksOs({ env: o.env, gateway: grantRaw, log: (line) => o.log(line) });
   const workerId = workerHostId();
 
   let catalog = await loadCatalog(o.root, client);
@@ -220,7 +226,17 @@ export async function startWorker(o: WorkerOptions): Promise<Worker> {
       await refresher?.beforeJob(str(job.ProjectId), str(job.WorkspaceId));
       await store.loadProject(str(job.ProjectId), new Set(engineRef?.working() ?? []), { workspaceId: str(job.WorkspaceId) });
       refresher?.afterLoad(str(job.ProjectId));
-      const p = store.get('Project', str(job.ProjectId));
+      let p = store.get('Project', str(job.ProjectId));
+      // a linked Blocks OS project is ready with an active grant: its dev address is read from Blocks OS once and saved
+      // (never a Blocks project made here); a failure is the build's own plain message later
+      if (p && blocksOs && isBlocksOsProject(p, o.env) && !str(p.BlocksOsProjectDomain) && str(p.BlocksOsGrantStatus) === "active") {
+        try {
+          await ensureBlocksOsProject({ env: o.env, gateway: grantRaw, projectId: str(p.ItemId), log });
+          p = (await store.refreshRow("Project", str(p.ItemId))) ?? p;
+        } catch (e) {
+          log(`[engine] context of ${str(p.ItemId).slice(0, 8)}: the Blocks OS project's address is not known yet (${errTag(e)})`);
+        }
+      }
       if (p) {
         const repoPath = folderRoot ? path.join(folderRoot, 'projects', str(p.WorkspaceId), str(p.ItemId), 'repo') : '';
         try { syncProjectRegistry(p, repoPath); } catch {}
@@ -425,6 +441,12 @@ export async function startWorker(o: WorkerOptions): Promise<Worker> {
   const provisionTimer = provisioner ? setInterval(provisionScan, 30_000) : null;
   if (provisioner) provisionScan();
 
+  // The Blocks OS path (MF_BLOCKS_OS=true, BLOCKS-OS-DESIGN.md): a project linked to the person's own Blocks OS project
+  // is built through its engine grant (blocksOs/client.ts), never the CLI account. The grant is read and rotated
+  // through the service gateway WITHOUT the privacy guard (it would rewrite the ciphertext); the keep-alive renews the
+  // grants of projects with active work every 15 minutes (refresh tokens are 30 minutes sliding).
+  const keepAlive = blocksOs ? startBlocksOsKeepAlive({ rows: (schema) => store.rows(schema), log }) : null;
+
   // Engine & capacity: the host's heartbeat (its own timers, never in the way of the jobs; failures are only logged)
   const has = (schema: string) => catalog.fields(schema) !== null;
   const heartbeat = readOnly ? null : createHeartbeat({
@@ -455,7 +477,7 @@ export async function startWorker(o: WorkerOptions): Promise<Worker> {
   aiSync?.start();
 
   const c = config();
-  log(`[engine] MADP engine worker ${workerId} on tenant ${env.tenant.slice(0, 6)}… (code of ${EVALUATED_AT}; pace ${c.pace}${c.enabled ? "" : ", paused"}; jobs since ${o.since ?? "always"}; project folders ${folderRoot ?? "off (MF_ENGINE_ROOT not set)"}; Blocks provisioning ${provisioner ? "on" : "off"})`);
+  log(`[engine] MADP engine worker ${workerId} on tenant ${env.tenant.slice(0, 6)}… (code of ${EVALUATED_AT}; pace ${c.pace}${c.enabled ? "" : ", paused"}; jobs since ${o.since ?? "always"}; project folders ${folderRoot ?? "off (MF_ENGINE_ROOT not set)"}; Blocks provisioning ${provisioner ? "on" : "off"}; Blocks OS projects ${blocksOs ? "on" : "off"})`);
   if (pool) log(`[engine] AI accounts: ${pool.accounts().map((a) => a.label).join(", ") || "none found yet"} (rotation at ${pool.rotateAtPercent()} %)`);
   if (scope.projectIds.length || scope.kinds.length || readOnly) log(`[engine] scope: projects ${scope.projectIds.join(",") || "all"}; kinds ${scope.kinds.join(",") || "all"}; read-only ${readOnly ? "on" : "off"}`);
   void poll();
@@ -476,6 +498,8 @@ export async function startWorker(o: WorkerOptions): Promise<Worker> {
       if (timer) clearTimeout(timer);
       if (provisionTimer) clearInterval(provisionTimer);
       void provisioner?.stop();
+      keepAlive?.stop();
+      if (blocksOs && !draining) uninstallBlocksOs();
       heartbeat?.stop();
       aiSync?.stop();
       if (refreshTimer) clearTimeout(refreshTimer);

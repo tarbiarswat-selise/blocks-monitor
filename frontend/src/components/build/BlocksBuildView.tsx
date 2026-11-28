@@ -38,6 +38,7 @@ import { formatDateTime } from "@/lib/dates";
 import { formatNumber } from "@/i18n/format";
 import { STEP_TABS, STEP_TAB_LABEL, linkedTimelineStage, resolveStepTab, searchWithStepTab, searchWithoutStage, type StepTab } from "./buildTabs";
 import { buildGate } from "./blocksBuild";
+import { checkEngineGrant, signInForEngineGrant } from "./engineGrant";
 import { BlocksChangeBuildView } from "./BlocksChangeBuildView";
 import { ChangeRequestLayer } from "@/components/changes/ChangeRequestLayer";
 import { BuildOverview } from "./BuildOverview";
@@ -171,6 +172,9 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [cancelled, setCancelled] = useState(false);
+  // the engine's grant on the person's own Blocks OS project, checked before a build starts (engineGrant.ts)
+  const [grantIssue, setGrantIssue] = useState<"sign_in" | "not_registered" | "unavailable" | null>(null);
+  const [grantPending, setGrantPending] = useState(false);
   // the build and preview jobs on the page when a start was requested: its "requested" line shows until its job is here
   const [requestedOver, setRequestedOver] = useState<ReadonlySet<string> | null>(null);
   const [studioSeen, setStudioSeen] = useState(false);
@@ -387,9 +391,23 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
   const readError = milestones.error ?? tickets.error;
   // a new start clears the notices of the previous build (its cancel line or error)
   const runBuild = (milestoneId: string) => {
-    accept.reset(); feedbackOp.reset(); setCancelled(false); setCancelError(null);
-    setRequestedOver(startSnapshot(jobs));
-    void start.run({ milestoneId });
+    accept.reset(); feedbackOp.reset(); setCancelled(false); setCancelError(null); setGrantIssue(null);
+    const go = () => { setRequestedOver(startSnapshot(jobs)); void start.run({ milestoneId }); };
+    // a project on the person's own Blocks OS project: the development team needs its grant there first
+    if (!record?.blocksOsProjectRef) return go();
+    setGrantPending(true);
+    void checkEngineGrant(projectId).then((check) => {
+      setGrantPending(false);
+      if (check.ok) go();
+      else setGrantIssue(check.code);
+    });
+  };
+  const signInForGrant = () => {
+    setGrantPending(true);
+    void signInForEngineGrant(projectId).then((check) => {
+      // on "sign_in" the page is on its way to the sign-in; otherwise say what is wrong
+      if (check.ok || check.code !== "sign_in") { setGrantPending(false); setGrantIssue(check.ok ? null : check.code); }
+    });
   };
   // the requested job is on the page now (running, waiting for you or stopped): it speaks for itself
   const requestedShown = start.success !== null && !startAnswered(jobs, requestedOver);
@@ -409,7 +427,7 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
     case "start":
       primary = {
         label: step.primary.label, icon: <Hammer size={16} strokeWidth={1.75} aria-hidden />, disabled: step.primary.disabled,
-        reason: step.primary.reason ?? undefined, pending: start.pending, pendingLabel: step.previewOnly ? t("build.page.requestingPreview", "Requesting the preview…") : t("build.page.starting", "Starting the build…"),
+        reason: step.primary.reason ?? undefined, pending: start.pending || grantPending, pendingLabel: step.previewOnly ? t("build.page.requestingPreview", "Requesting the preview…") : t("build.page.starting", "Starting the build…"),
         onClick: () => gate.milestone && runBuild(gate.milestone.id),
       };
       break;
@@ -577,6 +595,12 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
           {requestedShown && (step.phase === "ready" || step.phase === "planning" || step.phase === "stopped") && <p role="status" className="text-[13px] text-[rgb(var(--c-success-text))]">{start.success}</p>}
           {step.stopReason && !requestedShown && <p role="status" className="text-[13px] text-danger">{step.stopReason}</p>}
           {cancelled && <p role="status" className="text-[13px] text-[rgb(var(--c-success-text))]">{t("build.page.cancelled", "The build was cancelled.")}</p>}
+          {grantIssue === "sign_in" && <p role="status" className="flex flex-wrap items-center gap-3 text-[13px] text-ink">
+            {t("build.page.engineGrant.signIn", "Sign in again so the team can keep building.")}
+            <Button size="sm" variant="secondary" disabled={grantPending} onClick={signInForGrant}>{t("build.page.engineGrant.signInButton", "Sign in")}</Button>
+          </p>}
+          {grantIssue === "not_registered" && <p role="alert" className="text-[13px] text-danger">{t("build.page.engineGrant.notRegistered", "Your Blocks project doesn't allow the development team yet. Ask the Blocks team to allow the Factory for it.")}</p>}
+          {grantIssue === "unavailable" && <p role="alert" className="text-[13px] text-danger">{t("build.page.engineGrant.unavailable", "We couldn't reach your Blocks project just now. Please try again in a moment.")}</p>}
           {(error || readError) && <p role="alert" className="text-[13px] text-danger">{error ?? readError}</p>}
           {accept.success && !acceptFor && <p role="status" className="text-[13px] text-[rgb(var(--c-success-text))]">{t("build.page.acceptedThanks", "Milestone accepted. Thank you.")}</p>}
           {feedbackOp.success && !feedbackFor && step.feedback.open > 0 && <p role="status" className="text-[13px] text-[rgb(var(--c-success-text))]">{t("build.page.feedbackSent", "Your feedback is with the development team. A new preview follows.")}</p>}
@@ -599,7 +623,7 @@ export function BlocksBuildView({ projectId }: { projectId: string }) {
               focusNumber={step.change?.number ?? null} now={step.change} onOpenBoard={() => select("board")} onOpenQueue={() => select("queue")} />
           ) : <BuildOverview step={step} milestones={list} tickets={tickets.data} previewOf={previewOf}
             runningId={active ? jobMilestoneId(active) : null} stoppedOf={stoppedOf} acceptedText={acceptedText}
-            alsoStart={step.alsoStart ? { label: t("build.step.primary.startMilestone", "Start the build of milestone {number}", { number: step.alsoStart.number }), onClick: () => runBuild(step.alsoStart!.id), disabled: start.pending } : null}
+            alsoStart={step.alsoStart ? { label: t("build.step.primary.startMilestone", "Start the build of milestone {number}", { number: step.alsoStart.number }), onClick: () => runBuild(step.alsoStart!.id), disabled: start.pending || grantPending } : null}
             previewActions={previewActions} onPreviewOpen={(id) => openedPreviews.mark(previewOf(id)?.id)}
             previewFooter={<FeedbackList items={myFeedback} projectId={projectId} />}
             onOpenBoard={() => select("board")} onOpenQueue={() => select("queue")} />}
