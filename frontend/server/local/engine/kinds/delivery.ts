@@ -344,7 +344,7 @@ const checksNote = (a: AcceptOutcome): AcceptOutcome | null => (a.status === "fa
  *  (data-sync.json and uilm.json "pending"), and both syncs retry those by themselves; the change's own checks run
  *  again on the repos and commits accept.json kept for that build. The tickets of that build get the new notes; the
  *  job's ErrorCode says what is still open, like any build's. */
-async function finishAfterDeploy(run: JobRun, what: string, keep: string[], crId = ""): Promise<KindResult> {
+async function finishAfterDeploy(run: JobRun, what: string, keep: string[], crId = "", milestoneId = ""): Promise<KindResult> {
   run.resumeHere();
   if (!realMode()) return { outputs: keep, message: `Nothing was left to finish after the deploy of ${what}.` };
   await run.step(5, `Finishing the steps after the deploy of ${what}.`);
@@ -383,7 +383,18 @@ async function finishAfterDeploy(run: JobRun, what: string, keep: string[], crId
       diagnosed: before?.diagnosed ?? [],
     });
   }
+  // a milestone's checks run again and failed: the same loop as after its build (MILESTONE_FIX), so its next fix round
+  // starts by itself while the project's policy allows; what they found is kept for that round under this job
+  let fixing: MilestoneNext | null = null;
+  if (milestoneId && checks.status !== "none") {
+    recordFoundChecks(run, app, { commits: readFound(app, afterJobId)?.commits ?? [], checks, sinceMs: since });
+    if (checks.status === "failed") fixing = await milestoneAfterRed(run, milestoneId, checks);
+  }
   const note = afterDeployNote(tables, checksNote(checks), texts);
+  if (fixing?.action === "fix") {
+    const line = `${what}: its checks on dev did not pass (${checksCount(checks)}): fixing what they found, round ${fixing.round} of ${fixing.of}.`;
+    return { outputs: [...keep, ...tickets.map((t) => `Ticket:${t.id}`)], message: clip(withTexts(line, note, line), 200), ...(issues.length ? { attention: issues, attentionDetails: details } : {}) };
+  }
   const message = issues.length
     ? withTexts(`The steps after the deploy of ${what} are still not finished.`, note, `${what} is still not finished.`)
     : withTexts(`The steps after the deploy of ${what} are finished.`, note, `${what} is finished.`);
@@ -491,7 +502,7 @@ async function buildRun(run: JobRun): Promise<KindResult> {
   const m = run.p.row("Milestone", milestoneId);
   if (!m) throw new Error("the milestone of this build no longer exists");
   const name = str(m.Name) || `Milestone ${num(m.Number, 1)}`;
-  if (run.input.afterDeploy === true) return finishAfterDeploy(run, `milestone ${num(m.Number, 1) || 1}`, []);
+  if (run.input.afterDeploy === true) return finishAfterDeploy(run, `milestone ${num(m.Number, 1) || 1}`, [], "", milestoneId);
   // what its checks found after a deploy: a fix round of the same milestone (it deploys and checks from its start, so it
   // holds the product's merge turn for its whole run, like a change's)
   if (run.input.fixChecks === true) return inTurn(run, `The fix round of ${name}`, () => milestoneFixRound(run, { m, milestoneId, name }));
