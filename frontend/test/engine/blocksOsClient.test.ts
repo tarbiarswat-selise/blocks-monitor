@@ -56,7 +56,7 @@ describe("the Blocks OS client", () => {
     const c = await createBlocksOsClient({ env: ENV, gateway: gw, projectId: PROJECT, fetch: b.fetch });
     await c.call("data", "GET", "/schemas");
     const token = b.calls[0]!;
-    expect(token.url).toBe(`https://iam.test/api/oidc/token?tenant_id=${TENANT}`);
+    expect(token.url).toBe("https://iam.test/api/oidc/token");
     expect(token.headers).toMatchObject({ "Content-Type": "application/x-www-form-urlencoded", "x-blocks-key": "root-key-test" });
     expect(Object.fromEntries(new URLSearchParams(token.body))).toEqual({ grant_type: "refresh_token", refresh_token: "rt-0", client_id: "client-test" });
     expect(b.calls[1]!.headers.Authorization).toBe(`Bearer ${jwt(TENANT, 1)}`);

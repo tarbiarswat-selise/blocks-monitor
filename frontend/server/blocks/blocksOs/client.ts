@@ -4,7 +4,7 @@
 //
 //   - reads Project.BlocksOsProjectRef / BlocksOsProjectDomain / BlocksOsGrantCiphertext / BlocksOsGrantStatus with the
 //     Factory's service identity (the gateway passed in: the UNSCRUBBED one, the privacy guard would mangle ciphertext),
-//   - refreshes the project-scoped access token at <iam>/api/oidc/token?tenant_id=<project tenant> when it has less than
+//   - refreshes the project-scoped access token at <iam>/api/oidc/token (no tenant in the URL; x-blocks-key = root key, as the Blocks CLI does) when it has less than
 //     2 minutes left (refresh tokens rotate: the new one is written back, encrypted, before the token is used),
 //     one refresh per project at a time in this process (refreshes of other projects run in parallel),
 //   - calls iam / os / release / data with Authorization: Bearer <project token> and x-blocks-key: <root key>,
@@ -213,7 +213,7 @@ export async function createBlocksOsClient(o: BlocksOsClientOptions): Promise<Bl
     const body = new URLSearchParams({ grant_type: "refresh_token", refresh_token: grant.refreshToken, client_id: text(grant.clientId) || cfg.clientId }).toString();
     let res: Awaited<ReturnType<FetchLike>>;
     try {
-      res = await doFetch(`${cfg.base("iam")}/oidc/token?tenant_id=${encodeURIComponent(tenantId)}`, {
+      res = await doFetch(`${cfg.base("iam")}/oidc/token`, {
         method: "POST",
         headers: { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded", "x-blocks-key": cfg.rootKey },
         body,
