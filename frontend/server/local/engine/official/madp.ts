@@ -282,13 +282,15 @@ function fitting(lines: string[]): string {
 /** Fails the job in plain words: what stopped, at which step, why in general terms, and what happens next and who acts
  *  (a line that would be too long drops the step first, then the cause, never the next step). The lane's own output
  *  stays in the engine log and the product's lane log (never on the page: it holds tool noise and host details).
- *  `fix`: the work was a fix round of a change (a person decides on the change's page). */
-export function laneFailure(what: string, r: Pick<LaneResult, "code" | "tail" | "steps"> & Pick<Partial<LaneResult>, "capacity">, o: { fix?: boolean } = {}): JobFailure {
+ *  `fix`: the work was a fix round of a change (a person decides on the change's page) or of a milestone (on the build
+ *  page, from its preview). */
+export function laneFailure(what: string, r: Pick<LaneResult, "code" | "tail" | "steps"> & Pick<Partial<LaneResult>, "capacity">, o: { fix?: "change" | "milestone" } = {}): JobFailure {
   if (r.capacity) return new JobFailure(capacityMessage(r.capacity), CAPACITY_CODE);
   // the agent ran to its end but changed no file (quick lane status "FAILED (no_changes)"): not "did not finish". A fix
   // round whose failing checks are the environment's never gets here: the engine ends it "nothing to change"
   if (r.code === 4 && r.tail.some((l) => /\bno_changes\b/.test(l))) {
-    const next = o.fix ? "Decide on the change's page how to go on." : "Describe the change more precisely and start it again.";
+    const next = o.fix === "milestone" ? "Try its preview and send what does not work as feedback, or accept it on the build page."
+      : o.fix ? "Decide on the change's page how to go on." : "Describe the change more precisely and start it again.";
     return new JobFailure(fitting([`${what} stopped: the development agent found nothing to change, so nothing was deployed. ${next}`, `${what} stopped: nothing to change was found. ${next}`]), "madp.no_changes");
   }
   const known = LANE_EXIT[r.code];

@@ -93,8 +93,11 @@ describe("the rules for a job's line", () => {
 
   it("a failure line says what happens next and who acts, and keeps it within a job's line", () => {
     // a fix round's developer that found nothing to change: a person decides on the change's page
-    const fix = laneFailure("CR-007: SIA progress invoicing per partial service", { code: 4, tail: ["status   FAILED (no_changes)  (19s, exit 4)"], steps: [] }, { fix: true });
+    const fix = laneFailure("CR-007: SIA progress invoicing per partial service", { code: 4, tail: ["status   FAILED (no_changes)  (19s, exit 4)"], steps: [] }, { fix: "change" });
     expect(fix.message).toBe("CR-007: SIA progress invoicing per partial service stopped: the development agent found nothing to change, so nothing was deployed. Decide on the change's page how to go on.");
+    // a milestone's fix round: the person goes on from its preview and the build page
+    const ms = laneFailure("Milestone 2: Winner, closing and daily reset", { code: 4, tail: ["status   FAILED (no_changes)  (19s, exit 4)"], steps: [] }, { fix: "milestone" });
+    expect(ms.message).toMatch(/nothing was deployed\. Try its preview and send what does not work as feedback, or accept it on the build page\.$/);
     // a long label and step: the step and then the cause give way, the next step never does
     const long = "CR-012: Progress invoicing per partial service with deductions on the final invoice";
     const f = laneFailure(long, { code: 5, tail: [], steps: [{ name: "verify[api]", outcome: "FAIL typecheck=2", seconds: 9 }] });

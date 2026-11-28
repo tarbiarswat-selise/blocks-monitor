@@ -126,7 +126,7 @@ export function fidelityRules(o: { tokens: boolean; screens: number }): string[]
       : ["- Tokens: there is no token file; read the colours, type, spacing, radii and shadows from design-master.md and the screen PNGs and put them in the app's theme, replacing the template's defaults."]),
     "- Never fall back to template defaults where the approved screens show something else: no default header bar colour, plain white cards on grey, unstyled browser form controls (inputs, selects, checkboxes, buttons) or generic placeholder layouts. Style every control as drawn (height, radius, border, fill, focus ring, label placement).",
     `- Implement every approved screen faithfully (${o.screens ? `${o.screens} screen${o.screens === 1 ? "" : "s"}` : "each screen"}): the same regions and proportions (split panels, side or top navigation, hero areas), the same hierarchy and type sizes, the same colours on the same surfaces, the same imagery or illustration placement, the same copy where it is product copy. Open the PNG before you write a screen and compare your result with it before you finish.`,
-    `- Write and commit ${DESIGN_MAP_FILE} in the web app's repository: {"version": 1, "screens": [{"file": "screen-1.png", "name": "<the screen's name>", "route": "/path" (the app path that shows it, null when no route shows it), "signIn": true|false (the route needs a signed-in user), "reason": "" (why route is null)}]}, one entry per approved screen. After the deploy MADP opens every route at the screen's design size and compares it with the approved PNG; a screen below the bar comes back as a fix task.`,
+    `- Write and commit ${DESIGN_MAP_FILE} in the web app's repository: {"version": 1, "screens": [{"file": "screen-1.png", "name": "<the screen's name>", "route": "/path" (the app path that shows it, null when no route shows it), "signIn": true|false (the route needs a signed-in user), "reason": "" (why route is null), "steps": [] (only for a screen that shows a state a person reaches by acting on the route: a sheet, dialog or menu opened, a filled form or an error after typing; the actions in order, at most ${MAX_SCREEN_STEPS}, e.g. [{"do": "click", "role": "button", "name": "Add a place"}, {"do": "fill", "label": "Place name", "value": "Nonna Rosa"}, {"do": "press", "key": "Enter"}]; "do" is click, fill, press, hover or wait ("ms" up to 3000), each element found by "role" + "name", "label", "placeholder", "text" or "testId")}]}, one entry per approved screen. After the deploy MADP opens every route at the screen's design size, does its steps, and compares the page with the approved PNG; a screen below the bar comes back as a fix task.`,
   ];
 }
 
@@ -138,6 +138,77 @@ export interface MappedScreen {
   route: string | null;
   signIn: boolean;
   reason: string;
+  /** What a person does on the route before the screen shows (a sheet, dialog or menu opened, an error after typing):
+   *  the check does the same before it takes the picture. */
+  steps?: ScreenStep[];
+}
+
+/** One action on the page before the picture: an element found by its role and accessible name, its label, its
+ *  placeholder, its visible text or its test id; a key press; or a short wait. */
+export interface ScreenStep {
+  do: "click" | "fill" | "press" | "hover" | "wait";
+  role?: string;
+  name?: string;
+  label?: string;
+  placeholder?: string;
+  text?: string;
+  testId?: string;
+  value?: string;
+  key?: string;
+  ms?: number;
+}
+
+export const MAX_SCREEN_STEPS = 10;
+const STEP_ROLES = new Set(["button", "link", "textbox", "searchbox", "tab", "menuitem", "menuitemradio", "menuitemcheckbox", "checkbox", "radio", "combobox", "option", "switch", "listitem", "row", "cell", "heading", "img", "slider", "spinbutton", "treeitem"]);
+const stepText = (v: unknown, max = 120): string | undefined => (typeof v === "string" && v.trim() && !/[\u0000-\u001f]/.test(v) ? v.trim().slice(0, max) : undefined);
+
+/** A screen's steps from the map; null when one is not usable (the whole entry then counts as not mapped) (pure). */
+export function parseScreenSteps(raw: unknown): ScreenStep[] | null {
+  if (raw === undefined || raw === null) return [];
+  if (!Array.isArray(raw) || raw.length > MAX_SCREEN_STEPS) return null;
+  const out: ScreenStep[] = [];
+  for (const r of raw) {
+    if (!r || typeof r !== "object") return null;
+    const x = r as Record<string, unknown>;
+    const what = x.do;
+    if (what === "wait") {
+      const ms = typeof x.ms === "number" && Number.isFinite(x.ms) ? Math.round(x.ms) : NaN;
+      if (!(ms > 0 && ms <= 3000)) return null;
+      out.push({ do: "wait", ms });
+      continue;
+    }
+    if (what !== "click" && what !== "fill" && what !== "press" && what !== "hover") return null;
+    const role = stepText(x.role, 40)?.toLowerCase();
+    if (role && !STEP_ROLES.has(role)) return null;
+    const target: ScreenStep = { do: what };
+    if (role) { target.role = role; const n = stepText(x.name); if (n) target.name = n; }
+    else {
+      const label = stepText(x.label), placeholder = stepText(x.placeholder), text = stepText(x.text), testId = stepText(x.testId, 80);
+      if (label) target.label = label;
+      else if (placeholder) target.placeholder = placeholder;
+      else if (text) target.text = text;
+      else if (testId) target.testId = testId;
+    }
+    const hasTarget = Boolean(target.role || target.label || target.placeholder || target.text || target.testId);
+    if (what === "press") {
+      const key = stepText(x.key, 30);
+      if (!key || !/^[A-Za-z0-9+]+$/.test(key)) return null;
+      target.key = key;
+    } else if (!hasTarget) return null;
+    if (what === "fill") {
+      if (typeof x.value !== "string" || x.value.length > 200 || /[\u0000-\u001f]/.test(x.value)) return null;
+      target.value = x.value;
+    }
+    out.push(target);
+  }
+  return out;
+}
+
+/** A step as people read it (pure). */
+export function stepLine(s: ScreenStep): string {
+  if (s.do === "wait") return `wait ${s.ms} ms`;
+  const t = s.role ? `${s.role}${s.name ? ` "${s.name}"` : ""}` : s.label ? `field labelled "${s.label}"` : s.placeholder ? `field "${s.placeholder}"` : s.text ? `"${s.text}"` : s.testId ? `test id ${s.testId}` : "the page";
+  return s.do === "fill" ? `type "${s.value}" into ${t}` : s.do === "press" ? `press ${s.key}${s.role || s.label || s.placeholder || s.text || s.testId ? ` on ${t}` : ""}` : `${s.do} ${t}`;
 }
 
 /** The lane's screen map (DESIGN_MAP_FILE); null when it is not a usable map. A route is an app path ("/x?y=1"), never
@@ -159,7 +230,13 @@ export function parseDesignMap(text: string | null): MappedScreen[] | null {
     const file = typeof r.file === "string" ? r.file.trim() : "";
     if (!/^[\w.-]+\.png$/i.test(file)) continue;
     const route = typeof r.route === "string" && /^\/(?!\/)[^\s\\]*$/.test(r.route.trim()) ? r.route.trim() : null;
-    out.push({ file, name: typeof r.name === "string" ? r.name.slice(0, 120) : "", route, signIn: r.signIn === true, reason: typeof r.reason === "string" ? r.reason.slice(0, 200) : "" });
+    const steps = parseScreenSteps(r.steps);
+    const reason = typeof r.reason === "string" ? r.reason.slice(0, 200) : "";
+    if (steps === null) {
+      out.push({ file, name: typeof r.name === "string" ? r.name.slice(0, 120) : "", route: null, signIn: r.signIn === true, reason: `its steps in ${DESIGN_MAP_FILE} are not usable (at most ${MAX_SCREEN_STEPS}: click, fill, press, hover or wait, each with a role and name, label, placeholder, text or test id)` });
+      continue;
+    }
+    out.push({ file, name: typeof r.name === "string" ? r.name.slice(0, 120) : "", route, signIn: r.signIn === true, reason, ...(steps.length ? { steps } : {}) });
   }
   return out;
 }

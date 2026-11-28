@@ -164,3 +164,40 @@ describe("more polish rounds while many screens are below the bar", () => {
     expect(polishAgain({ round: 5, max: 2, below: 9, total: 18, belowBefore: 12 })).toBe(false);
   });
 });
+
+describe("screens a person reaches by acting (screen-map steps)", () => {
+  it("keeps usable steps on a screen's entry", () => {
+    const map = parseDesignMap(JSON.stringify({ version: 1, screens: [{ file: "screen-8.png", name: "Add a place", route: "/", signIn: false, reason: "", steps: [
+      { do: "click", role: "button", name: "Add a place" },
+      { do: "fill", label: "Place name", value: "Nonna Rosa" },
+      { do: "press", key: "Enter" },
+      { do: "wait", ms: 300 },
+    ] }] }));
+    expect(map?.[0]?.route).toBe("/");
+    expect(map?.[0]?.steps).toEqual([
+      { do: "click", role: "button", name: "Add a place" },
+      { do: "fill", label: "Place name", value: "Nonna Rosa" },
+      { do: "press", key: "Enter" },
+      { do: "wait", ms: 300 },
+    ]);
+  });
+  it("a screen without steps has none", () => {
+    expect(parseDesignMap(JSON.stringify({ screens: [{ file: "screen-1.png", route: "/" }] }))?.[0]?.steps).toBeUndefined();
+  });
+  it.each([
+    [{ do: "eval", text: "x" }],
+    [{ do: "click" }],
+    [{ do: "click", role: "script", name: "x" }],
+    [{ do: "fill", label: "Name" }],
+    [{ do: "press", key: "Enter; rm" }],
+    [{ do: "wait", ms: 60_000 }],
+    Array.from({ length: 11 }, () => ({ do: "wait", ms: 10 })),
+  ])("an unusable step leaves the screen unmapped, with the reason (%#)", (...steps) => {
+    const m = parseDesignMap(JSON.stringify({ screens: [{ file: "screen-2.png", route: "/", steps }] }))?.[0];
+    expect(m?.route).toBeNull();
+    expect(m?.reason).toMatch(/steps .* not usable/);
+  });
+  it("the lane's rule explains the steps", () => {
+    expect(fidelityRules({ tokens: true, screens: 3 }).join("\n")).toMatch(/"steps"/);
+  });
+});

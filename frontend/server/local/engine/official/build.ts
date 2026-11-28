@@ -668,7 +668,7 @@ export async function runOfficialWork(run: JobRun, app: OfficialApp, ask: WorkAs
     const why = mergeFailureOf(r);
     if (why) throw new MergeConflict(`${ask.label} could not be merged cleanly onto the latest development branch (${why === "regate_failed" ? "its checks failed on top of the changes that landed meanwhile" : "it conflicts with changes that landed meanwhile"}). Nothing was deployed.`.slice(0, 300), why);
   }
-  if (r.code !== 0) throw laneFailure(ask.label, r, { fix: !!ask.fix });
+  if (r.code !== 0) throw laneFailure(ask.label, r, { fix: ask.fix ? (o.kind === "milestone" ? "milestone" : "change") : undefined });
   // pushed to dev: the deploy on the user's Blocks OS project and its smoke check, then the dev address
   if (onBlocksOs) await deployOnBlocksOs(run, app, (p, l) => run.step(p, l));
   return done;

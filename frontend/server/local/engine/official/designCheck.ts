@@ -11,7 +11,7 @@ import path from "node:path";
 import type { JobRun } from "../run.ts";
 import type { OfficialApp } from "./app.ts";
 import { approvedDesign, type DesignHandoff } from "./handoff.ts";
-import { DESIGN_MAP_FILE, GRID_H, GRID_W, compareGrids, fidelityBar, parseDesignMap, type DesignOutcome, type MappedScreen, type ScreenResult } from "./designFidelity.ts";
+import { DESIGN_MAP_FILE, GRID_H, GRID_W, compareGrids, fidelityBar, parseDesignMap, stepLine, type DesignOutcome, type MappedScreen, type ScreenResult, type ScreenStep } from "./designFidelity.ts";
 
 const MAX_SCREENS = 24;
 const PAGE_MS = 30_000;
@@ -41,13 +41,53 @@ const webKey = (app: Pick<OfficialApp, "repos">): string => {
 };
 
 type Browser = { newPage(o: { viewport: { width: number; height: number } }): Promise<Page>; close(): Promise<void> };
+type Locator = {
+  first(): Locator;
+  click(o: { timeout: number }): Promise<void>;
+  fill(value: string, o: { timeout: number }): Promise<void>;
+  hover(o: { timeout: number }): Promise<void>;
+  press(key: string, o: { timeout: number }): Promise<void>;
+};
 type Page = {
   goto(url: string, o: { waitUntil: "networkidle" | "load"; timeout: number }): Promise<unknown>;
+  getByRole?(role: string, o?: { name?: string; exact?: boolean }): Locator;
+  getByLabel?(text: string): Locator;
+  getByPlaceholder?(text: string): Locator;
+  getByText?(text: string): Locator;
+  getByTestId?(id: string): Locator;
+  keyboard?: { press(key: string): Promise<void> };
+  waitForTimeout?(ms: number): Promise<void>;
   screenshot(o: { type: "png"; fullPage: boolean }): Promise<Buffer>;
   setContent(html: string): Promise<void>;
   evaluate<T, A>(fn: (a: A) => Promise<T> | T, arg: A): Promise<T>;
   close(): Promise<void>;
 };
+
+const STEP_MS = 8_000;
+
+/** Does a screen's steps on the page (the state the approved screen shows); throws with the step that did not work. */
+async function doSteps(page: Page, steps: readonly ScreenStep[]): Promise<void> {
+  for (const [i, s] of steps.entries()) {
+    try {
+      if (s.do === "wait") { await page.waitForTimeout!(s.ms ?? 0); continue; }
+      const el = s.role ? page.getByRole!(s.role, s.name ? { name: s.name } : undefined)
+        : s.label ? page.getByLabel!(s.label)
+        : s.placeholder ? page.getByPlaceholder!(s.placeholder)
+        : s.text ? page.getByText!(s.text)
+        : s.testId ? page.getByTestId!(s.testId)
+        : null;
+      if (s.do === "press") { if (el) await el.first().press(s.key!, { timeout: STEP_MS }); else await page.keyboard!.press(s.key!); continue; }
+      if (!el) throw new Error("no element");
+      if (s.do === "click") await el.first().click({ timeout: STEP_MS });
+      else if (s.do === "hover") await el.first().hover({ timeout: STEP_MS });
+      else await el.first().fill(s.value ?? "", { timeout: STEP_MS });
+    } catch (e) {
+      throw new Error(`step ${i + 1} (${stepLine(s)}) did not work: ${e instanceof Error ? e.message.split("\n")[0]!.slice(0, 100) : "error"}`);
+    }
+  }
+  // the sheet or dialog's own transition
+  await page.waitForTimeout?.(600);
+}
 
 /** Both images scaled to the grid in the browser; answers their RGBA pixels. */
 async function grids(page: Page, design: string, built: string): Promise<[number[], number[]]> {
@@ -132,6 +172,7 @@ export async function runDesignCheck(run: JobRun, app: Pick<OfficialApp, "repos"
       const page = await browser.newPage({ viewport });
       try {
         await page.goto(`${base}${m.route}`, { waitUntil: "networkidle", timeout: PAGE_MS }).catch(() => page.goto(`${base}${m.route}`, { waitUntil: "load", timeout: PAGE_MS }));
+        if (m.steps?.length) await doSteps(page, m.steps);
         const shot = await page.screenshot({ type: "png", fullPage: false });
         const [a, b] = await grids(page, png.toString("base64"), shot.toString("base64"));
         const similarity = compareGrids(a, b);
