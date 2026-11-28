@@ -228,7 +228,9 @@ export async function createBlocksOsClient(o: BlocksOsClientOptions): Promise<Bl
     }
     const access = text(json.access_token);
     if (!res.ok || json.error || !access) {
-      await markExpired(`was refused (HTTP ${res.status})`);
+      // IAM's error code and description only (never a token)
+      const why = [text(json.error), text(json.error_description), text(json.message)].filter(Boolean).join(": ").replace(/[A-Za-z0-9_-]{40,}/g, "…").slice(0, 200);
+      await markExpired(`was refused (HTTP ${res.status}${why ? `: ${why}` : ""})`);
       throw new BlocksOsGrantExpired(projectId);
     }
     const claimed = tokenTenant(access);
