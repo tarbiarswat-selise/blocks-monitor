@@ -175,6 +175,8 @@ export function createBlocksHost(o: {
   const superAdminEmails = new Set(listEnv(o.env.MF_PLATFORM_SUPER_ADMIN_EMAILS).map((e) => e.toLowerCase()));
   type Profile = { email: string; firstName: string; lastName: string; displayName: string };
   const profiles = new Map<string, Profile & { at: number }>();
+  /** By Factory account id: the profile of a session that holds none (opened before sessions kept it). */
+  const accountProfiles = new Map<string, Profile & { at: number }>();
   const PROFILE_TTL_MS = 30 * 60_000;
   function rememberProfile(userId: string, p: Profile) {
     profiles.delete(userId);
@@ -269,7 +271,22 @@ export function createBlocksHost(o: {
       token = bearer;
     }
     let context: FnContext;
-    try { context = await verify(token, current.state === "ok" ? current.session.profile : undefined); }
+    // a session opened before sessions kept their profile: the Factory account it belongs to says who it is
+    let held = current.state === "ok" ? current.session.profile : undefined;
+    if (current.state === "ok" && !held && isOidcToken(token) && signupBackend) {
+      const id = current.session.userId;
+      const hit = accountProfiles.get(id);
+      if (hit && Date.now() - hit.at < PROFILE_TTL_MS) held = hit;
+      else {
+        const u = await signupBackend.userById(id).catch(() => null);
+        if (u?.email) {
+          held = { email: u.email, firstName: u.firstName || "", lastName: "", displayName: "" };
+          accountProfiles.set(id, { ...held, at: Date.now() });
+          if (accountProfiles.size > 5000) accountProfiles.delete(accountProfiles.keys().next().value!);
+        }
+      }
+    }
+    try { context = await verify(token, held); }
     catch (e) {
       if (transientVerifyError(e)) return { state: "unavailable" };
       if (sid) sessions.end(req, res);
