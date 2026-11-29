@@ -239,6 +239,9 @@ export function createBlocksHost(o: {
   /** The Factory caller of verified OIDC claims (web client or engine client). */
   const oidcContext = async (claims: OidcClaims, token: string, held?: Profile): Promise<FnContext> => {
     const p = await oidcProfile(claims, token, held);
+    // nobody can tell who this is (no email in the token, none held by the session, the issuer's userinfo refused):
+    // the person signs in again, never an endless "unavailable"
+    if (!p.email) throw new Error("oidc_rejected");
     const isSuper = Boolean(p.email) && superAdminEmails.has(p.email.toLowerCase());
     // Without a Factory account the caller cannot own data (the Factory's RBAC is its IAM): refuse rather than half-work.
     const factoryUserId = await factoryUserFor(p).catch((e: unknown) => { console.warn(`[oidc] Factory account lookup failed: ${e instanceof Error ? e.message.slice(0, 160) : "error"}`); return null; });
