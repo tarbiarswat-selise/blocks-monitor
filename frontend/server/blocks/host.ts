@@ -182,11 +182,13 @@ export function createBlocksHost(o: {
     if (profiles.size > 5000) profiles.delete(profiles.keys().next().value!);
   }
   /** Email and names: the token's claims, else the IAM's userinfo (cached per user). */
-  async function oidcProfile(claims: OidcClaims, token: string): Promise<Profile> {
+  async function oidcProfile(claims: OidcClaims, token: string, held?: Profile): Promise<Profile> {
     const fromToken: Profile = { email: claims.email, firstName: claims.firstName, lastName: claims.lastName, displayName: claims.displayName };
     if (claims.email) { rememberProfile(claims.sub, fromToken); return fromToken; }
     const hit = profiles.get(claims.sub);
     if (hit && Date.now() - hit.at < PROFILE_TTL_MS) return hit;
+    // the profile this server's own session was opened for (verified at sign-in): the issuer's userinfo is not needed
+    if (held?.email) { rememberProfile(claims.sub, held); return held; }
     const info = oidc ? await oidc.userinfo(token).catch(() => null) : null;
     if (info && (!info.sub || info.sub === claims.sub) && info.email) {
       const p = { email: info.email, firstName: info.firstName || claims.firstName, lastName: info.lastName || claims.lastName, displayName: info.displayName || claims.displayName };
@@ -219,7 +221,7 @@ export function createBlocksHost(o: {
   }
   const appDomain = new URL(o.appOrigin).hostname;
   /** The verified caller as the functions see them. The Factory tenant is always the data tenant. */
-  const verify = async (token: string): Promise<FnContext> => {
+  const verify = async (token: string, held?: Profile): Promise<FnContext> => {
     if (!isOidcToken(token)) {
       // A Factory-tenant token: the Factory IAM verifies it (errors propagate: refused → 401, outage → 503).
       const user = await iam.me(token);
@@ -232,11 +234,11 @@ export function createBlocksHost(o: {
     let claims: OidcClaims;
     try { claims = await oidc.verify(token); }
     catch (e) { if (e instanceof OidcRejected) throw new Error("oidc_rejected"); throw e; }
-    return oidcContext(claims, token);
+    return oidcContext(claims, token, held);
   };
   /** The Factory caller of verified OIDC claims (web client or engine client). */
-  const oidcContext = async (claims: OidcClaims, token: string): Promise<FnContext> => {
-    const p = await oidcProfile(claims, token);
+  const oidcContext = async (claims: OidcClaims, token: string, held?: Profile): Promise<FnContext> => {
+    const p = await oidcProfile(claims, token, held);
     const isSuper = Boolean(p.email) && superAdminEmails.has(p.email.toLowerCase());
     // Without a Factory account the caller cannot own data (the Factory's RBAC is its IAM): refuse rather than half-work.
     const factoryUserId = await factoryUserFor(p).catch((e: unknown) => { console.warn(`[oidc] Factory account lookup failed: ${e instanceof Error ? e.message.slice(0, 160) : "error"}`); return null; });
@@ -264,7 +266,7 @@ export function createBlocksHost(o: {
       token = bearer;
     }
     let context: FnContext;
-    try { context = await verify(token); }
+    try { context = await verify(token, current.state === "ok" ? current.session.profile : undefined); }
     catch (e) {
       if (transientVerifyError(e)) return { state: "unavailable" };
       if (sid) sessions.end(req, res);
@@ -1032,7 +1034,7 @@ export function createBlocksHost(o: {
           const expiresAtMs = Math.min(Date.now() + tokens.expiresInSec * 1000, claims.exp * 1000);
           // The session belongs to the Factory account the sign-in maps to (the caller resolution compares against it).
           sessions.create(req, res, { accessToken: tokens.accessToken, refreshToken: tokens.refreshToken || "oidc-session", expiresAtMs, userId: context.userId },
-            { lifetimeMs: oidcSessionDays * 24 * 60 * 60 * 1000 });
+            { lifetimeMs: oidcSessionDays * 24 * 60 * 60 * 1000, ...(context.email ? { profile: { email: context.email, firstName: "", lastName: "", displayName: context.displayName ?? "" } } : {}) });
           await ensurePersonalWorkspace(context).catch(() => null);
           return send(res, 200, { ok: true, data: { profile: profileOf(context), expiresInSec: Math.max(0, Math.round((expiresAtMs - Date.now()) / 1000)) } });
         } catch (e) {

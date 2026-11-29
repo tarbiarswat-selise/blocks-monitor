@@ -258,6 +258,7 @@ export function createOidc(c: OidcConfig) {
     const tokens = tokensOf(body);
     if (!tokens) throw new OidcRejected("no_token");
     rememberIssued(tokens.accessToken, tokens.expiresInSec);
+    if (tokens.idToken) rememberIssued(tokens.idToken, tokens.expiresInSec);
     return tokens;
   }
 
@@ -277,6 +278,7 @@ export function createOidc(c: OidcConfig) {
       const tokens = tokensOf(await res.json().catch(() => null));
       if (!tokens) return { ok: false, refused: true };
       rememberIssued(tokens.accessToken, tokens.expiresInSec);
+      if (tokens.idToken) rememberIssued(tokens.idToken, tokens.expiresInSec);
       return { ok: true, tokens: { ...tokens, refreshToken: tokens.refreshToken || refreshToken } };
     } catch { return { ok: false, refused: false }; }
   }

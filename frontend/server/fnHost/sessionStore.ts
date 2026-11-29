@@ -18,7 +18,11 @@ export interface SessionData {
   userId: string;
   issuedAtMs: number;
   endsAtMs: number;
+  /** The verified profile the session was opened for (OIDC sign-ins: the issuer's userinfo cannot be relied on later). */
+  profile?: SessionProfile;
 }
+
+export interface SessionProfile { email: string; firstName: string; lastName: string; displayName: string }
 
 export type SessionRead =
   | { state: "ok"; session: SessionData }
@@ -28,7 +32,7 @@ export type SessionRead =
 
 export interface SessionStore {
   /** opts.lifetimeMs: how long the session lasts in total (it renews its access token meanwhile); default 8 hours. */
-  create(req: IncomingMessage, res: ServerResponse, tokens: IamTokens, opts?: { lifetimeMs?: number }): SessionData;
+  create(req: IncomingMessage, res: ServerResponse, tokens: IamTokens, opts?: { lifetimeMs?: number; profile?: SessionProfile }): SessionData;
   read(req: IncomingMessage, res: ServerResponse): Promise<SessionRead>;
   end(req: IncomingMessage, res: ServerResponse): SessionData | null;
   clear(res: ServerResponse): void;

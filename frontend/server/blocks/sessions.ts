@@ -50,7 +50,16 @@ function sessionOf(v: unknown): SessionData | null {
     sid: s.sid, accessToken: s.accessToken, refreshToken: s.refreshToken, userId: s.userId,
     expiresAtMs: s.expiresAtMs, issuedAtMs: s.issuedAtMs, endsAtMs: s.endsAtMs,
     ...(isText(s.refreshCookie) && s.refreshCookie ? { refreshCookie: s.refreshCookie } : {}),
+    ...(profileOf(s.profile) ? { profile: profileOf(s.profile)! } : {}),
   };
+}
+
+function profileOf(v: unknown): SessionData["profile"] | null {
+  if (!v || typeof v !== "object") return null;
+  const p = v as Record<string, unknown>;
+  if (!isText(p.email) || !p.email.includes("@") || p.email.length > 320) return null;
+  const t = (x: unknown) => (isText(x) ? x.slice(0, 200) : "");
+  return { email: p.email, firstName: t(p.firstName), lastName: t(p.lastName), displayName: t(p.displayName) };
 }
 
 function loadStore(p: SessionPersistence, nowMs: number): Map<string, SessionData> {
@@ -124,7 +133,8 @@ export function createBlocksSessions(iam: Pick<IamAuth, "refresh">, now = Date.n
       const raw = randomBytes(32).toString("hex");
       const sid = createHash("sha256").update(raw).digest("hex");
       const lifetimeMs = Math.min(Math.max(opts?.lifetimeMs ?? SESSION_MS, 60_000), MAX_SESSION_MS);
-      const data: SessionData = { ...tokens, sid, issuedAtMs: now(), endsAtMs: now() + lifetimeMs };
+      const profile = profileOf(opts?.profile);
+      const data: SessionData = { ...tokens, sid, issuedAtMs: now(), endsAtMs: now() + lifetimeMs, ...(profile ? { profile } : {}) };
       entries.set(sid, data);
       save();
       setSessionCookie(res, sessionCookie(raw, { secure: true, maxAgeS: Math.floor(lifetimeMs / 1000) }));
